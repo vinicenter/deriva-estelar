@@ -1,0 +1,2529 @@
+'use strict';
+// Superfície planetária 3D de nova geração:
+// • Terreno expandido com normais analíticas suaves, textura procedural de microdetalhe + bump-map por bioma e sombras reais
+// • Oceanos de água, rios de lava e mares ácidos animados por shaders customizados (ondas, Fresnel e reflexo solar)
+// • Céu alienígena com planetas-irmãos/luas em fase crescente, anéis equatoriais e auroras polares animadas
+// • Flora alienígena rica, colunas geológicas, gêiseres ativos, rebanhos terrestres e arraias voadoras
+// • Sondas científicas 3D de missões da Guilda + Ruínas antigas
+// • Traje EVA com Propulsor Jetpack e scanner topográfico no radar.
+
+const SURF_SIZE = 1500;     // lado da malha principal de terreno (m)
+const SURF_SEG = 192;       // células por lado
+const SURF_STEP = SURF_SIZE / SURF_SEG;
+const SURF_RECENTER = 75;
+const PROP_CELL = 10;
+const PROP_RADIUS = 330;
+const SAMPLE_COUNT = 4;
+const O2_TIME = 240;
+const TAKEOFF_TIME = 6.4;
+const BOARD_DIST = 12;
+const FLY_SPEED = 48;
+const FLY_BOOST = 92;
+const LAND_ALT = 65;
+const LAND_SPEED = 24;
+const CEILING = 400;
+const ENTRY_ALT = 960;
+const ENTRY_END = 235;
+const ENTRY_TIME = 5.4;
+const SKY_T0 = 115;
+const SKY_T1 = 580;
+const CLOUD_ALT = 340;
+const EXIT_RISE = 740;
+const LAND_WHY = {
+  liquid: 'Não dá para pousar sobre líquido',
+  steep: 'Terreno inclinado demais para pousar',
+  ruins: 'Perto demais das estruturas para pousar',
+};
+const COLLECT_DIST = 3.5;
+
+const SURF_SKY_VERT = `
+varying vec3 vDir;
+void main() {
+  vDir = position;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+
+const SURF_SKY_FRAG = `
+uniform vec3 zenith; uniform vec3 horizon; uniform vec3 sunDir; uniform vec3 sunCol;
+uniform float sunSize; uniform float haze; uniform float stars; uniform float bh; uniform float time;
+uniform vec3 ringN; uniform float ringOn; uniform vec3 ringCol;
+varying vec3 vDir;
+float h3(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+void main() {
+  vec3 d = normalize(vDir);
+  float up = max(d.y, 0.0);
+  vec3 col = mix(horizon, zenith, pow(up, 0.48));
+  float sd = dot(d, sunDir);
+  float disc = smoothstep(1.0 - sunSize * 1.25, 1.0 - sunSize, sd);
+  col += sunCol * (pow(max(sd, 0.0), 5.0) * 0.3 * haze + pow(max(sd, 0.0), 80.0) * 0.55);
+  // Faixa de brilho crepuscular perto do horizonte solar
+  float hGlow = pow(1.0 - clamp(abs(d.y), 0.0, 1.0), 5.0) * pow(max(sd, 0.0), 2.0) * haze * 0.25;
+  col += mix(sunCol, vec3(1.0, 0.55, 0.28), 0.4) * hGlow;
+  vec3 cell = floor(d * 270.0);
+  float s = h3(cell);
+  float tw = 0.65 + 0.35 * sin(time * 2.0 + s * 60.0);
+  col += vec3(step(0.997, s) * stars * tw * smoothstep(-0.02, 0.2, d.y)) * (1.0 - disc);
+  if (bh > 0.5) {
+    col = mix(col, vec3(0.0), disc);
+    col += sunCol * smoothstep(1.0 - sunSize * 2.3, 1.0 - sunSize * 1.08, sd) * (1.0 - disc) * 1.6;
+  } else {
+    col = mix(col, sunCol * 1.45 + 0.35, disc);
+  }
+  if (ringOn > 0.5 && d.y > 0.0) {
+    float dn = dot(d, ringN);
+    if (dn < -0.0001) {
+      float t = -ringN.y / dn;
+      float r = length(d * t + vec3(0.0, 1.0, 0.0));
+      float band = smoothstep(1.35, 1.42, r) * (1.0 - smoothstep(2.15, 2.25, r)) * (0.55 + 0.45 * sin(r * 44.0));
+      band *= 1.0 - 0.85 * step(1.78, r) * step(r, 1.85);
+      col = mix(col, ringCol, band * 0.82 * smoothstep(0.0, 0.08, d.y));
+    }
+  }
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+const AURORA_FRAG = `
+uniform float time; uniform vec3 colA; uniform vec3 colB; uniform float fade;
+varying vec2 vUv;
+void main() {
+  float wave = sin(vUv.x * 18.8495 + time * 0.45) * 0.5 + sin(vUv.x * 43.982 - time * 0.7) * 0.5;
+  float curtains = 0.45 + 0.55 * sin(vUv.x * 81.68 + wave * 3.0 + time * 0.9);
+  float vert = smoothstep(0.0, 0.22, vUv.y) * pow(1.0 - vUv.y, 1.7);
+  float a = vert * curtains * 0.38 * fade;
+  vec3 c = mix(colA, colB, clamp(vUv.y * 1.3 + wave * 0.2, 0.0, 1.0));
+  gl_FragColor = vec4(c * a * 1.6, a);
+}`;
+
+const LIQUID_VERT = `
+uniform float time; uniform float kind;
+varying vec3 vW; varying vec2 vUv;
+void main() {
+  vUv = uv;
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  if (kind < 0.5) {
+    float w1 = sin(wp.x * 0.08 + time * 1.6) * cos(wp.z * 0.07 - time * 1.2) * 0.28;
+    float w2 = sin((wp.x + wp.z) * 0.19 - time * 2.3) * 0.11;
+    wp.y += w1 + w2;
+  } else {
+    wp.y += sin(wp.x * 0.06 + time * 0.9) * cos(wp.z * 0.06 + time * 0.7) * 0.14;
+  }
+  vW = wp.xyz;
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+
+const LIQUID_FRAG = `
+uniform float time; uniform float kind; uniform vec3 baseCol; uniform vec3 deepCol;
+uniform vec3 sunDir; uniform vec3 sunCol; uniform vec3 fogColor; uniform float fogNear; uniform float fogFar;
+varying vec3 vW;
+float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise2(vec2 p) {
+  vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash2(i), hash2(i + vec2(1,0)), f.x), mix(hash2(i + vec2(0,1)), hash2(i + vec2(1,1)), f.x), f.y);
+}
+void main() {
+  vec3 V = normalize(cameraPosition - vW);
+  float distCam = length(cameraPosition - vW);
+  vec3 col;
+  float alpha = 0.88;
+
+  if (kind < 0.5) {
+    // Oceano: normais de ondas analíticas, reflexo Fresnel do céu e brilho solar especular
+    vec2 p = vW.xz * 0.22;
+    float nx = sin(p.x * 1.7 + time * 2.1) * 0.08 + cos(p.y * 2.3 - time * 1.7) * 0.06 + (noise2(p * 1.8 + time * 0.4) - 0.5) * 0.08;
+    float nz = cos(p.y * 1.9 + time * 1.8) * 0.08 + sin(p.x * 2.1 + time * 1.4) * 0.06 + (noise2(p * 1.8 - time * 0.35) - 0.5) * 0.08;
+    vec3 N = normalize(vec3(nx, 1.0, nz));
+    float fres = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+    float diff = max(dot(N, sunDir), 0.0);
+    vec3 H = normalize(sunDir + V);
+    float spec = pow(max(dot(N, H), 0.0), 90.0) * 1.35 + pow(max(dot(N, H), 0.0), 18.0) * 0.18;
+    float caustic = noise2(vW.xz * 0.14 + vec2(time * 0.25, -time * 0.18));
+    col = mix(deepCol, baseCol, clamp(0.35 + diff * 0.45 + caustic * 0.25, 0.0, 1.0));
+    col = mix(col, fogColor * 1.15 + sunCol * 0.15, clamp(fres * 0.72, 0.0, 0.82));
+    col += sunCol * spec;
+    alpha = 0.86;
+  } else if (kind < 1.5) {
+    // Lava incandescente com crosta escura e veios convectivos
+    vec2 p = vW.xz * 0.055 + vec2(time * 0.03, time * 0.018);
+    float n1 = noise2(p * 2.2) * 0.6 + noise2(p * 5.4 - time * 0.08) * 0.4;
+    float cracks = smoothstep(0.42, 0.72, n1);
+    vec3 crust = vec3(0.09, 0.03, 0.02);
+    vec3 magma = mix(vec3(1.0, 0.28, 0.04), vec3(1.0, 0.86, 0.32), smoothstep(0.5, 0.88, n1));
+    col = mix(crust, magma, cracks);
+    alpha = 1.0;
+  } else {
+    // Mar de ácido sulfúrico com redemoinhos cáusticos
+    vec2 p = vW.xz * 0.09;
+    float n = noise2(p * 2.0 + time * 0.22) * 0.6 + noise2(p * 4.5 - time * 0.3) * 0.4;
+    vec3 N = normalize(vec3((n - 0.5) * 0.2, 1.0, (0.5 - n) * 0.2));
+    float spec = pow(max(dot(N, normalize(sunDir + V)), 0.0), 32.0) * 0.55;
+    col = mix(vec3(0.28, 0.36, 0.06), vec3(0.82, 0.92, 0.26), smoothstep(0.3, 0.78, n)) + sunCol * spec;
+    alpha = 0.92;
+  }
+
+  float fogF = smoothstep(fogNear, fogFar, distCam);
+  col = mix(col, fogColor, fogF);
+  gl_FragColor = vec4(col, alpha);
+}`;
+
+const SKY_BODY_FRAG = `
+uniform vec3 sunDir; uniform vec3 baseCol; uniform vec3 bandCol; uniform vec3 skyHaze;
+varying vec3 vN; varying vec3 vL;
+void main() {
+  vec3 n = normalize(vN);
+  float diff = smoothstep(-0.08, 0.85, dot(n, sunDir));
+  float bands = 0.5 + 0.5 * sin(vL.y * 14.0 + sin(vL.x * 5.0) * 0.6);
+  vec3 surf = mix(baseCol, bandCol, bands * 0.55);
+  vec3 lit = surf * diff * 1.25;
+  // O lado noturno da lua funde-se de modo realista com o céu atmosférico
+  float alpha = clamp(diff * 0.92 + 0.06, 0.0, 0.95);
+  gl_FragColor = vec4(mix(skyHaze * 0.2, lit, diff), alpha);
+}`;
+
+const SURF_WX_VERT = `
+uniform vec3 center; uniform vec3 box; uniform vec3 vel; uniform float time; uniform float size; uniform float pxScale;
+varying float vA;
+void main() {
+  vec3 p = position + vel * time;
+  p = mod(p - center, box) - box * 0.5 + center;
+  vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  vA = 1.0 - smoothstep(0.3, 0.5, length((p - center) / box));
+  gl_PointSize = clamp(size * pxScale / -mv.z, 1.0, 24.0);
+  gl_Position = projectionMatrix * mv;
+}`;
+
+const SURF_WX_FRAG = `
+uniform vec3 color; varying float vA;
+void main() {
+  float d = length(gl_PointCoord - 0.5);
+  gl_FragColor = vec4(color * smoothstep(0.5, 0.0, d) * vA, 1.0);
+}`;
+
+// Relevo geológico enriquecido por classe de planeta, em metros.
+function terrainSpec(p) {
+  const N = makeNoise(p.seed ^ 0x5f3759df);
+  const fb = (x, y, s, o) => N.fbm(x * s + 11.3, y * s - 7.1, 0.37, o);
+  const rd = (x, y, s, o) => N.ridged(x * s - 3.7, y * s + 5.9, 1.91, o);
+  const fine = (x, y) => (N.noise3(x * 0.12, y * 0.12, 4.2) - 0.5) * 1.15;
+  let height, liquid = null;
+  switch (p.typeKey) {
+    case 'oceanico':
+      height = (x, y) => {
+        const cont = (fb(x, y, 0.0024, 5) - 0.5) * 155 - 3;
+        const cliffs = rd(x, y, 0.0085, 3) ** 3 * 22;
+        return cont + (cont > 2 ? cliffs : 0) + fine(x, y);
+      };
+      liquid = { level: 0, kind: 'water' };
+      break;
+    case 'exuberante':
+      height = (x, y) => {
+        const base = (fb(x, y, 0.0028, 5) - 0.5) * 115 + 10;
+        const hills = rd(x, y, 0.009, 4) ** 2 * 18;
+        return base + hills + fine(x, y) * 0.85;
+      };
+      liquid = { level: 0, kind: 'water' };
+      break;
+    case 'desertico':
+      height = (x, y) => {
+        const b = fb(x, y, 0.0023, 4);
+        const dunes = (1 - Math.abs(Math.sin(x * 0.075 + y * 0.025 + b * 9.5))) * 7.5;
+        // Mesetas tabulares esculpidas pelo vento
+        const mesaRaw = fb(x + 400, y - 300, 0.004, 3);
+        const mesa = smooth(clamp((mesaRaw - 0.62) / 0.08, 0, 1)) * 28;
+        return (b - 0.5) * 75 + dunes + mesa + fine(x, y) * 0.5;
+      };
+      break;
+    case 'gelado':
+      height = (x, y) => (fb(x, y, 0.0028, 4) - 0.5) * 78 + rd(x, y, 0.0085, 4) ** 3 * 56 + fine(x, y);
+      break;
+    case 'vulcanico':
+      height = (x, y) => (fb(x, y, 0.0032, 4) - 0.5) * 96 + rd(x, y, 0.0068, 4) ** 2 * 58 + fine(x, y);
+      liquid = { level: -12, kind: 'lava' };
+      break;
+    case 'toxico':
+      height = (x, y) => (fb(x, y, 0.0036, 4) - 0.5) * 68 + rd(x, y, 0.011, 3) ** 2 * 14 + fine(x, y) * 1.4;
+      liquid = { level: -6, kind: 'acid' };
+      break;
+    case 'cristalino':
+      height = (x, y) => {
+        const t = ((fb(x, y, 0.0028, 4) - 0.5) * 112) / 7.5;
+        const f = t - Math.floor(t);
+        return (Math.floor(t) + smooth(clamp((f - 0.68) / 0.32, 0, 1))) * 7.5 + fine(x, y) * 0.4;
+      };
+      break;
+    default:
+      height = (x, y) => {
+        const base = (fb(x, y, 0.0028, 5) - 0.5) * 88 + rd(x, y, 0.011, 4) ** 2 * 24;
+        return base + fine(x, y) * 1.3;
+      };
+  }
+  return { N, height, liquid };
+}
+
+function surfaceColor(p, spec, life) {
+  const k = p.typeKey, N = spec.N;
+  const pal = makePalette(p.type.palette);
+  const lv = spec.liquid ? spec.liquid.level : -999;
+  const wetSand = hexToRgb('#8f7d56'), sand = hexToRgb('#d4be84'), grass = hexToRgb('#487d36');
+  const jungle = hexToRgb('#1f5e26'), jungle2 = hexToRgb('#449432'), moss = hexToRgb('#5ea868');
+  const rock = hexToRgb('#6a655e'), darkRock = hexToRgb('#3e3a36'), snow = [240, 246, 252], mats = [205, 102, 68];
+  return (x, y, h, steep) => {
+    const n = N.noise3(x * 0.045, y * 0.045, 8.8);
+    const strata = 0.5 + 0.5 * Math.sin(h * 0.55 + n * 2.5);
+    let c;
+    switch (k) {
+      case 'oceanico': case 'exuberante': {
+        const above = h - lv;
+        if (above < 0.7) c = wetSand;
+        else if (above < 2.2) c = mixRgb(wetSand, sand, (above - 0.7) / 1.5);
+        else c = k === 'exuberante' ? mixRgb(mixRgb(jungle, jungle2, n), moss, strata * 0.25) : mixRgb(grass, sand, n * 0.32);
+        if (steep > 0.65) c = mixRgb(c, mixRgb(darkRock, rock, strata), clamp((steep - 0.65) * 2.4, 0, 1));
+        if (above > 36 + n * 6) c = mixRgb(c, snow, clamp((above - 36 - n * 6) / 5, 0, 1));
+        break;
+      }
+      case 'gelado':
+        c = pal(0.6 + n * 0.4);
+        if (steep > 0.5) c = mixRgb(c, [58, 114, 178], clamp((steep - 0.5) * 2.1, 0, 0.88));
+        break;
+      case 'vulcanico':
+        c = pal(0.22 + n * 0.62);
+        if (steep > 0.75) c = mixRgb(c, [24, 18, 16], 0.5);
+        if (h - lv < 2.4) c = mixRgb(c, [255, 115, 28], clamp(1 - (h - lv) / 2.4, 0, 1) * 0.9);
+        break;
+      case 'cristalino': {
+        const layer = ((Math.floor((h + 75) / 7.5) % 5) + 5) % 5;
+        c = pal(clamp(layer / 5 + n * 0.22, 0, 1));
+        if (steep > 0.85) c = mixRgb(c, [225, 210, 255], 0.45);
+        break;
+      }
+      case 'toxico':
+        c = pal(0.32 + n * 0.56);
+        if (h - lv < 1.8) c = mixRgb(c, [145, 170, 32], 0.55);
+        break;
+      case 'desertico':
+        c = pal(0.34 + n * 0.42 + clamp(h / 120, -0.2, 0.22));
+        if (steep > 0.62) c = mixRgb(c, mixRgb(pal(0.15), pal(0.75), strata), clamp((steep - 0.62) * 2.2, 0, 0.88));
+        break;
+      default:
+        c = pal(0.28 + n * 0.56 + clamp(h / 200, -0.15, 0.15));
+        if (steep > 0.58) c = mixRgb(c, mixRgb(pal(0.12), pal(0.55), strata * 0.5), 0.65);
+    }
+    if (life === 'micro' && spec.liquid && h - lv > 0 && h - lv < 1.3) c = mixRgb(c, mats, 0.55);
+    return c;
+  };
+}
+
+function propSpec(p, life) {
+  const k = p.typeKey;
+  const alive = life === 'flora' || life === 'fauna';
+  const lush = k === 'exuberante' || (k === 'oceanico' && (alive || life === 'ruins'));
+  return {
+    rock: { rochoso: 0.22, desertico: 0.13, oceanico: 0.07, exuberante: 0.05, gelado: 0.1, vulcanico: 0.18, toxico: 0.14, cristalino: 0.06 }[k] ?? 0.1,
+    tree: lush ? (k === 'exuberante' ? 0.33 : 0.16) : 0,
+    glow: alive && !lush ? 0.12 : lush ? 0.06 : 0,
+    crystal: k === 'cristalino' ? 0.18 : k === 'rochoso' || k === 'gelado' ? 0.015 : 0,
+    spire: k === 'gelado' ? 0.08 : 0,
+    pillar: k === 'desertico' ? 0.04 : k === 'rochoso' ? 0.025 : 0,
+    vent: k === 'vulcanico' ? 0.032 : k === 'toxico' ? 0.026 : k === 'gelado' ? 0.018 : 0,
+  };
+}
+
+const Surface = {
+  scene: null,
+  view: 'third',
+  drag: null,
+  job: null,
+
+  bind(canvas) {
+    canvas.addEventListener('pointerdown', e => {
+      if ((!G.surface && !G.deck) || G.modal) return;
+      this.drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      try { canvas.setPointerCapture(e.pointerId); } catch { /* ponteiro já liberado */ }
+    });
+    canvas.addEventListener('pointermove', e => {
+      const d = this.drag, s = G.surface || G.deck;
+      if (!d || d.id !== e.pointerId || !s) return;
+      if (s.phase !== 'flight' && s.phase !== 'walk') return;
+      s.yawOff += (e.clientX - d.x) * 0.006;
+      s.pitch = clamp(s.pitch + (e.clientY - d.y) * 0.004, G.deck ? -1.3 : -0.35, 1.25);
+      d.x = e.clientX;
+      d.y = e.clientY;
+    });
+    const end = e => { if (this.drag && this.drag.id === e.pointerId) this.drag = null; };
+    canvas.addEventListener('pointerup', end);
+    canvas.addEventListener('pointercancel', end);
+  },
+
+  // ---- Pouso e decolagem ----
+  enter(p) {
+    const S = G.S;
+    const d = describePlanet(p);
+    const spec = terrainSpec(p);
+    this.spec = spec;
+    this.seed = p.seed;
+    this.level = spec.liquid ? spec.liquid.level : -Infinity;
+    this.color = surfaceColor(p, spec, d.life);
+    this.props = propSpec(p, d.life);
+    this.activeVents = [];
+    S.samples ||= {};
+    const H = spec.height, lv = this.level;
+    const dry = (x, y, m = 1.2) => H(x, y) > lv + m;
+    const flat = (x, y) => Math.abs(H(x + 6, y) - H(x - 6, y)) + Math.abs(H(x, y + 6) - H(x, y - 6)) < 4.2;
+    const rng = makeRng(hash32(p.seed, 4711));
+
+    let sx = 0, sy = 0;
+    search: for (let r = 0; r <= 1600; r += 24) {
+      for (let k = 0; k < 16; k++) {
+        const a = (k / 16) * TAU;
+        const x = Math.cos(a) * r, y = Math.sin(a) * r;
+        if (dry(x, y, 2) && flat(x, y)) { sx = x; sy = y; break search; }
+        if (r === 0) break;
+      }
+    }
+    const dryNear = (cx, cy, a, r0, m = 0.9) => {
+      let r = r0;
+      for (let k = 0; k < 16; k++) {
+        const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+        if (dry(x, y, m)) return [x, y];
+        r = k % 2 ? r * 0.78 : r * 1.22 + 12;
+      }
+      return [cx + Math.cos(a) * 20, cy + Math.sin(a) * 20];
+    };
+
+    const shipA = rng.range(0, TAU);
+    const s = {
+      p, d, phase: 'entry', t: 0, flightT: 0, landed: false,
+      shipX: sx, shipY: sy, shipA, shipZ: 0, shipSpeed: 30, shipVh: 0, shipBank: 0, thrust: 0, bumpCd: 0,
+      x: sx, y: sy, h: 0, vh: 0, vx: 0, vy: 0, a: shipA, onGround: true, jumpHeld: false,
+      jet: 100, jetting: false,
+      o2: 100, camYaw: shipA, yawOff: 0, pitch: 0.85, walk: 0, stepSin: 0,
+      collectI: -1, collectP: 0, podP: 0, hazard: null, warned: new Set(),
+      samples: [], ruins: null, missionPod: null, fauna: [], fliers: [],
+      skyShips: [], skyTimer: 8 + Math.random() * 15,
+      entry: { u: 0, atmo: d.pressure >= 0.12 },
+      entryHeat: 0, pitchOv: 0, shake: 0, fovK: 0, cloudWipe: 0, cinema: 1, cinemaCur: 1,
+      lastZ: 0, ringT: 1, toZ0: 0, ventTimer: 0,
+    };
+
+    const saved = S.samples[p.id] || [];
+    const base = SURFACE_SAMPLES[p.typeKey];
+    const bio = BIO_SAMPLES[d.life];
+    for (let i = 0; i < SAMPLE_COUNT; i++) {
+      const [x, y] = dryNear(sx, sy, (i / SAMPLE_COUNT) * TAU + rng.range(-0.45, 0.45), rng.range(55, 215));
+      const isBio = i === 1 && bio;
+      s.samples.push({ x, y, kind: isBio ? 'bio' : 'geo', label: isBio ? bio : base.label, got: !!saved[i] });
+    }
+    if (d.life === 'ruins') {
+      const [x, y] = dryNear(sx, sy, rng.range(0, TAU), rng.range(125, 185), 2);
+      s.ruins = { x, y, lore: p.seed % RUIN_LORE.length };
+      s.samples.push({ x: x + 9, y, kind: 'relic', label: 'Relíquia dos construtores', got: !!saved[SAMPLE_COUNT] });
+    }
+
+    // Sonda Científica de Missão (Expedição Planetária ativa neste planeta!)
+    const activeMis = typeof Missions !== 'undefined' ? Missions.planetMissionFor(p) : null;
+    if (activeMis) {
+      const [px, py] = dryNear(sx, sy, rng.range(0, TAU), rng.range(95, 150), 1.6);
+      s.missionPod = { x: px, y: py, missionId: activeMis.id, title: activeMis.title, done: false };
+    }
+
+    // Fauna terrestre
+    if (d.life === 'fauna') {
+      const [hx, hy] = dryNear(sx, sy, rng.range(0, TAU), rng.range(60, 110), 1.5);
+      const hue = rng.range(0, 360);
+      for (let i = 0; i < 8; i++) {
+        const a = rng.range(0, TAU), r = rng.range(0, 28);
+        s.fauna.push({
+          x: hx + Math.cos(a) * r, y: hy + Math.sin(a) * r, a: rng.range(0, TAU), hx, hy,
+          tx: hx, ty: hy, wait: rng.range(0, 4), phase: rng.range(0, TAU), size: rng.range(0.85, 1.6),
+          speed: rng.range(1.7, 3.2), color: hueShift([120, 195, 165], hue + rng.range(-25, 25)),
+        });
+      }
+    }
+    // Arraias celestes voadoras em mundos com fauna ou atmosfera viva
+    if (d.life === 'fauna' || p.typeKey === 'exuberante' || (p.typeKey === 'oceanico' && d.life !== 'none')) {
+      const hue = rng.range(0, 360);
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * TAU + rng.range(-0.3, 0.3);
+        s.fliers.push({
+          cx: sx + rng.range(-90, 90), cy: sy + rng.range(-90, 90),
+          r: rng.range(55, 130), alt: rng.range(26, 58),
+          ang: a, angV: (rng.chance(0.5) ? 1 : -1) * rng.range(0.11, 0.22),
+          phase: rng.range(0, TAU), size: rng.range(1.4, 2.6),
+          color: hueShift([95, 215, 235], hue + rng.range(-30, 30)),
+        });
+      }
+    }
+
+    this.build(s, rng);
+    G.surface = s;
+    this.job = this.terrainJob(Math.round(sx / SURF_STEP) * SURF_STEP, Math.round(sy / SURF_STEP) * SURF_STEP);
+    for (let r = this.job.next(); ; r = this.job.next()) if (r.done) { this.job = null; this.commitTerrain(r.value); break; }
+    s.shipZ = this.groundAt(sx, sy) + ENTRY_ALT;
+    s.lastZ = s.shipZ;
+    this.applySky();
+
+    this.setHud(true);
+    this.setTouchLabels('flight');
+    $('#sf-g').textContent = `${fmtNum(d.g, 2)} g`;
+    $('#sf-t').textContent = `${d.temp} °C`;
+    G.warpFx = 0.9;
+    Sfx.setEngine(0.6, false);
+    UI.toast(activeMis
+      ? `Reentrada em ${p.name}: sinal da Sonda da Guilda captado na superfície!`
+      : `Reentrada em ${p.name}: a Andorinha assume a descida.`, 'info');
+  },
+
+  shipAgl() {
+    const s = G.surface;
+    return s.shipZ - Math.max(this.groundAt(s.shipX, s.shipY), this.spec.liquid ? this.level : -Infinity);
+  },
+
+  landSpot(x, y) {
+    if (this.spec.liquid && this.groundAt(x, y) < this.level + 1) return 'liquid';
+    const H = this.spec.height;
+    if (Math.abs(H(x + 6, y) - H(x - 6, y)) + Math.abs(H(x, y + 6) - H(x, y - 6)) > 5.4) return 'steep';
+    const R = G.surface.ruins;
+    if (R && dist(x, y, R.x, R.y) < 26) return 'ruins';
+    const P = G.surface.missionPod;
+    if (P && dist(x, y, P.x, P.y) < 12) return 'ruins';
+    return null;
+  },
+
+  tryLand() {
+    const s = G.surface;
+    if (this.shipAgl() > LAND_ALT) return UI.toast(`Desça abaixo de ${LAND_ALT} m de altitude para pousar.`, 'bad');
+    if (s.shipSpeed > LAND_SPEED) return UI.toast('Reduza a velocidade para pousar.', 'bad');
+    const why = this.landSpot(s.shipX, s.shipY);
+    if (why) return UI.toast(`${LAND_WHY[why]}.`, 'bad');
+    s.phase = 'descent';
+    s.t = 0;
+    Sfx.dock();
+  },
+
+  touchdown() {
+    const s = G.surface;
+    s.phase = 'walk';
+    s.shipSpeed = s.shipVh = 0;
+    s.jet = 100;
+    s.jetting = false;
+    this.fixedColliders[0] = { x: s.shipX, y: s.shipY, r: 6 };
+    this.scatter(this.gcx, this.gcy);
+    const side = s.shipA + Math.PI / 2;
+    s.x = s.shipX + Math.cos(side) * 9;
+    s.y = s.shipY + Math.sin(side) * 9;
+    s.h = this.groundAt(s.x, s.y);
+    s.vx = s.vy = s.vh = 0;
+    s.a = s.camYaw = side;
+    s.yawOff = 0;
+    s.warned.delete('o2');
+    s.warned.delete('liq');
+    Sfx.setEngine(0);
+    Sfx.bump();
+    s.shake = Math.max(s.shake, 4);
+    this.dustBurst();
+    this.setTouchLabels('walk');
+    UI.toast(s.landed ? 'Pouso concluído.' : `Pouso concluído em ${s.p.name}. Segure Espaço no ar para acionar o Propulsor EVA!`, 'ok');
+    s.landed = true;
+  },
+
+  board() {
+    const s = G.surface;
+    s.phase = 'liftoff';
+    s.t = 0;
+    s.o2 = 100;
+    s.jet = 100;
+    s.jetting = false;
+    s.collectP = 0;
+    s.podP = 0;
+    s.yawOff = angleDiff(s.shipA, s.camYaw);
+    Sfx.setScan(false, 0);
+    Sfx.setJetpack(false);
+    Sfx.dock();
+    this.dustBurst();
+  },
+
+  startTakeoff() {
+    const s = G.surface;
+    s.phase = 'takeoff';
+    s.t = 0;
+    s.toZ0 = s.shipZ;
+    s.lastZ = s.shipZ;
+    s.cinema = 1;
+    G.veilRgb = '3,6,16';
+    UI.toast('Deixando a atmosfera…', 'info');
+  },
+
+  finishTakeoff() {
+    const s = G.surface, p = s.p, sh = G.S.ship;
+    const a = Math.atan2(sh.y - p.y, sh.x - p.x);
+    sh.x = p.x + Math.cos(a) * (p.r + 75);
+    sh.y = p.y + Math.sin(a) * (p.r + 75);
+    sh.a = a;
+    sh.vx = Math.cos(a) * 60;
+    sh.vy = Math.sin(a) * 60;
+    G.cam.x = sh.x;
+    G.cam.y = sh.y;
+    G.cam.zoom = 2.5;
+    G.veil = 1;
+    this.leave();
+    G.transit = { kind: 'out', p, t: 0, z0: 2.5 };
+    G.warpFx = 0.9;
+    UI.toast(`Decolagem concluída. ${p.name} fica para trás.`, 'info');
+    writeSave();
+  },
+
+  leave() {
+    if (this.scene) this.dispose();
+    this.job = null;
+    this.drag = null;
+    if (G.surface) {
+      G.surface = null;
+      this.setHud(false);
+    }
+    Sfx.setEngine(0);
+    Sfx.setScan(false, 0);
+    Sfx.setWind(0);
+    Sfx.setJetpack(false);
+  },
+
+  act() {
+    const s = G.surface;
+    if (s.phase === 'walk' && dist(s.x, s.y, s.shipX, s.shipY) < BOARD_DIST) this.board();
+    else if (s.phase === 'flight') this.tryLand();
+  },
+
+  toggleView() {
+    this.view = this.view === 'third' ? 'first' : 'third';
+    const walking = G.surface.phase === 'walk';
+    UI.toast(this.view === 'first' ? (walking ? 'Visão pelo capacete.' : 'Visão da cabine.') : (walking ? 'Câmera atrás do traje.' : 'Câmera atrás da nave.'), 'info');
+  },
+
+  setHud(on) {
+    document.body.classList.toggle('on-surface', on);
+    $('#surf').hidden = !on;
+    if (!on) this.setTouchLabels(null);
+  },
+
+  setTouchLabels(mode) {
+    const labels = {
+      flight: { scan: 'Descer', laser: 'Subir', brake: 'Freio', boost: 'Turbo', act: 'Pousar' },
+      walk: { scan: 'Coletar', laser: 'Pulo/Jet', brake: 'Recuar', boost: 'Correr', act: 'Nave' },
+      deck: { scan: 'Conversar', laser: 'Pular', brake: 'Recuar', boost: 'Correr', act: 'Ação' },
+    }[mode];
+    document.querySelectorAll('#touch-btns [data-k]').forEach(b => {
+      b.dataset.lbl ||= b.textContent;
+      b.textContent = labels ? labels[b.dataset.k] : b.dataset.lbl;
+    });
+    const hint = $('.stick-hint');
+    hint.dataset.lbl ||= hint.textContent;
+    hint.textContent = mode === 'walk' || mode === 'deck' ? 'Arraste para andar' : hint.dataset.lbl;
+  },
+
+  nearestSample(x, y) {
+    const s = G.surface;
+    if (s.missionPod && !s.missionPod.done) return s.missionPod;
+    let best = null, bd = Infinity;
+    for (const m of s.samples) {
+      if (m.got) continue;
+      const d = dist(x, y, m.x, m.y);
+      if (d < bd) { bd = d; best = m; }
+    }
+    return best;
+  },
+
+  // ---- Terreno com normais analíticas suaves e UVs fixadas no mundo ----
+  groundAt(x, y) {
+    const u = (x - this.gcx) / SURF_STEP + SURF_SEG / 2, v = (y - this.gcy) / SURF_STEP + SURF_SEG / 2;
+    const i = Math.floor(u), j = Math.floor(v);
+    if (!this.hs || i < 0 || j < 0 || i >= SURF_SEG || j >= SURF_SEG) return this.spec.height(x, y);
+    const n = SURF_SEG + 1, fx = u - i, fy = v - j, hs = this.hs;
+    const ha = hs[j * n + i], hb = hs[j * n + i + 1], hc = hs[(j + 1) * n + i], hd = hs[(j + 1) * n + i + 1];
+    return fy >= fx ? ha + (hd - hc) * fx + (hc - ha) * fy : ha + (hb - ha) * fx + (hd - hb) * fy;
+  },
+
+  *terrainJob(cx, cy) {
+    const n = SURF_SEG + 1, H = this.spec.height;
+    const hs = new Float32Array(n * n);
+    const col = new Float32Array(n * n * 3);
+    const nor = new Float32Array(n * n * 3);
+    const uvs = new Float32Array(n * n * 2);
+    const x0 = cx - SURF_SIZE / 2, y0 = cy - SURF_SIZE / 2;
+    for (let j = 0; j < n; j++) {
+      const wy = y0 + j * SURF_STEP;
+      for (let i = 0; i < n; i++) {
+        const wx = x0 + i * SURF_STEP;
+        const k = j * n + i;
+        hs[k] = H(wx, wy);
+        uvs[k * 2] = wx / 16;
+        uvs[k * 2 + 1] = wy / 16;
+      }
+      if (j % 6 === 5) yield;
+    }
+    const span = 2 * SURF_STEP;
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        const k = j * n + i;
+        const hL = i > 0 ? hs[k - 1] : H(x0 - SURF_STEP, y0 + j * SURF_STEP);
+        const hR = i < n - 1 ? hs[k + 1] : H(x0 + n * SURF_STEP, y0 + j * SURF_STEP);
+        const hD = j > 0 ? hs[k - n] : H(x0 + i * SURF_STEP, y0 - SURF_STEP);
+        const hU = j < n - 1 ? hs[k + n] : H(x0 + i * SURF_STEP, y0 + n * SURF_STEP);
+        const dhx = hR - hL, dhy = hU - hD;
+        const nl = Math.hypot(dhx, span, dhy);
+        nor[k * 3] = -dhx / nl;
+        nor[k * 3 + 1] = span / nl;
+        nor[k * 3 + 2] = -dhy / nl;
+
+        const steep = Math.hypot(dhx, dhy) / span;
+        const c = this.color(x0 + i * SURF_STEP, y0 + j * SURF_STEP, hs[k], steep);
+        col[k * 3] = c[0] / 255;
+        col[k * 3 + 1] = c[1] / 255;
+        col[k * 3 + 2] = c[2] / 255;
+      }
+      if (j % 8 === 7) yield;
+    }
+    return { cx, cy, hs, col, nor, uvs };
+  },
+
+  pumpTerrain(budgetMs = 3.5) {
+    const s = G.surface;
+    if (!this.job) {
+      const walking = s.phase === 'walk';
+      const fx = walking ? s.x : s.shipX, fy = walking ? s.y : s.shipY;
+      if (Math.max(Math.abs(fx - this.gcx), Math.abs(fy - this.gcy)) < SURF_RECENTER) return;
+      this.job = this.terrainJob(Math.round(fx / SURF_STEP) * SURF_STEP, Math.round(fy / SURF_STEP) * SURF_STEP);
+    }
+    if (s.phase !== 'walk') budgetMs = 5.5;
+    const t0 = performance.now();
+    while (performance.now() - t0 < budgetMs) {
+      const r = this.job.next();
+      if (r.done) {
+        this.job = null;
+        this.commitTerrain(r.value);
+        return;
+      }
+    }
+  },
+
+  commitTerrain({ cx, cy, hs, col, nor, uvs }) {
+    const n = SURF_SEG + 1;
+    const pos = this.tGeo.attributes.position;
+    for (let k = 0; k < n * n; k++) pos.array[k * 3 + 1] = hs[k];
+    pos.needsUpdate = true;
+    this.tGeo.attributes.color.array.set(col);
+    this.tGeo.attributes.color.needsUpdate = true;
+    this.tGeo.attributes.normal.array.set(nor);
+    this.tGeo.attributes.normal.needsUpdate = true;
+    this.tGeo.attributes.uv.array.set(uvs);
+    this.tGeo.attributes.uv.needsUpdate = true;
+    this.terrain.position.set(cx, 0, cy);
+    if (this.skirt) this.skirt.position.set(cx, this.spec.liquid ? this.level - 3 : -14, cy);
+    this.hs = hs;
+    this.gcx = cx;
+    this.gcy = cy;
+    if (this.liquid) this.liquid.position.set(cx, this.level, cy);
+    this.scatter(cx, cy);
+  },
+
+  // Textura procedural ladrilhável de microdetalhe + bump-map de superfície por bioma!
+  makeDetailTex(p) {
+    const S = 128, c = makeCanvas(S, S), ctx = c.getContext('2d');
+    const img = ctx.createImageData(S, S), dd = img.data;
+    const N = makeNoise(p.seed ^ 0x27d4eb2d);
+    const k = p.typeKey;
+    for (let y = 0; y < S; y++) {
+      const b = (y / S) * TAU;
+      for (let x = 0; x < S; x++) {
+        const a = (x / S) * TAU;
+        // Amostragem toroidal 4D aproximada para repetição 100% sem costuras
+        const tx = Math.cos(a) * 2.1, ty = Math.sin(a) * 2.1, tz = Math.cos(b) * 2.1 + Math.sin(b) * 1.4;
+        let v;
+        if (k === 'desertico') {
+          v = 0.5 + 0.5 * Math.sin(y * 0.49 + N.fbm(tx, ty, tz, 3) * 4.5);
+        } else if (k === 'cristalino') {
+          v = Math.floor(N.ridged(tx * 1.5, ty * 1.5, tz * 1.5, 3) * 6) / 6;
+        } else if (k === 'gelado') {
+          const cr = N.ridged(tx * 1.8, ty * 1.8, tz * 1.8, 4);
+          v = cr > 0.82 ? 0.35 : 0.75 + cr * 0.25;
+        } else {
+          v = N.fbm(tx * 1.7, ty * 1.7, tz * 1.7, 4);
+        }
+        const g = clamp(Math.round(196 + (v - 0.5) * 96), 120, 255);
+        const i = (y * S + x) * 4;
+        dd[i] = g; dd[i + 1] = g; dd[i + 2] = g; dd[i + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    return c;
+  },
+
+  scatter(cx, cy) {
+    const P = this.props, lv = this.level, s = G.surface || this.building;
+    const cells = Math.ceil(PROP_RADIUS / PROP_CELL);
+    const ci0 = Math.round(cx / PROP_CELL), cj0 = Math.round(cy / PROP_CELL);
+    const counts = {};
+    for (const k in this.inst) counts[k] = 0;
+    const colliders = (this.colliders = this.fixedColliders.slice());
+    this.activeVents = [];
+    const col = this.col;
+    const put = (key, x, h, y, sx, sy, sz, ry, tilt, rgb) => {
+      const im = this.inst[key];
+      if (!im || counts[key] >= im.instanceMatrix.count) return;
+      const i = counts[key]++;
+      this.e.set(tilt, ry, tilt * 0.6);
+      this.q.setFromEuler(this.e);
+      this.v.set(x, h, y);
+      this.s3.set(sx, sy, sz);
+      this.m4.compose(this.v, this.q, this.s3);
+      im.setMatrixAt(i, this.m4);
+      if (rgb) im.setColorAt(i, col.setRGB(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255));
+    };
+    const kinds = ['rock', 'tree', 'glow', 'crystal', 'spire', 'pillar', 'vent'];
+    const pal = this.pal, treePal = this.treePal, crysPal = this.crysPal;
+    const wet = this.spec.liquid?.kind === 'water';
+    const rockRgb = t => (wet ? mixRgb([92, 88, 80], [146, 138, 124], t) : mixRgb(pal(0.2 + t * 0.45), [40, 40, 44], 0.25));
+    for (let dj = -cells; dj <= cells; dj++) {
+      for (let di = -cells; di <= cells; di++) {
+        if (di * di + dj * dj > cells * cells) continue;
+        const r = makeRng(hash32(this.seed, ci0 + di, cj0 + dj, 77));
+        const x = (ci0 + di + r.next()) * PROP_CELL, y = (cj0 + dj + r.next()) * PROP_CELL;
+        const roll = r.next(), sc = r.next(), ry = r.next() * TAU, tilt = (r.next() - 0.5) * 0.3, hue = r.next();
+        let kind = null, acc = 0;
+        for (const k of kinds) { acc += P[k] || 0; if (roll < acc) { kind = k; break; } }
+        if (!kind) continue;
+        if (dist(x, y, s.shipX, s.shipY) < 11) continue;
+        if (s.ruins && dist(x, y, s.ruins.x, s.ruins.y) < 25) continue;
+        if (s.missionPod && dist(x, y, s.missionPod.x, s.missionPod.y) < 10) continue;
+        const h = this.groundAt(x, y);
+        if (h < lv + 0.4) continue;
+        if (kind === 'rock') {
+          const z = 0.35 + sc * sc * sc * 3.6;
+          put('rock', x, h - z * 0.24, y, z * (0.82 + hue * 0.5), z * 0.72, z, ry, tilt * 2, rockRgb(hue));
+          if (z > 0.85) colliders.push({ x, y, r: z * 0.85 });
+        } else if (kind === 'tree') {
+          const th = 4.2 + sc * 7.8, cr = 1.8 + sc * 2.6;
+          const tc = treePal[Math.floor(hue * treePal.length)];
+          put('trunk', x, h - 0.2, y, 1 + sc * 0.55, th, 1 + sc * 0.55, ry, tilt * 0.3);
+          put('crown', x, h + th, y, cr * 1.15, cr * (0.65 + hue * 0.45), cr * 1.15, ry, 0, tc);
+          // Segunda copa lateral + fruto bioluminescente em árvores maiores
+          if (sc > 0.45) {
+            const ox = Math.cos(ry) * cr * 0.65, oy = Math.sin(ry) * cr * 0.65;
+            put('crown', x + ox, h + th * 0.72, y + oy, cr * 0.72, cr * 0.5, cr * 0.72, ry + 1, 0, tc);
+          }
+          colliders.push({ x, y, r: 0.55 });
+        } else if (kind === 'glow') {
+          const sh = 0.7 + sc * 2.1, cr = 0.42 + sc * 0.72;
+          put('stalk', x, h - 0.05, y, 1 + sc * 0.4, sh, 1 + sc * 0.4, ry, tilt * 0.3);
+          put('cap', x, h + sh, y, cr * 1.2, cr * 0.75, cr * 1.2, ry, tilt * 0.3, hueShift([85, 230, 255], hue * 80 - 40));
+        } else if (kind === 'crystal') {
+          const z = 0.7 + sc * sc * 4.5;
+          const cc = crysPal[Math.floor(hue * crysPal.length)];
+          put('crystal', x, h - z * 0.28, y, z * 0.36, z * 1.75, z * 0.36, ry, tilt * 2.4, cc);
+          if (sc > 0.5) put('crystal', x + 0.45 * z, h - z * 0.3, y - 0.3 * z, z * 0.24, z * 1.1, z * 0.24, ry + 1.2, -tilt * 3, cc);
+          if (z > 1) colliders.push({ x, y, r: z * 0.45 });
+        } else if (kind === 'spire') {
+          const z = 1.2 + sc * sc * 4.8;
+          put('spire', x, h - 0.3, y, z * 0.46, z * 2.7, z * 0.46, ry, tilt);
+          colliders.push({ x, y, r: z * 0.42 });
+        } else if (kind === 'pillar') {
+          const z = 2.2 + sc * sc * 6.5, rad = 0.9 + hue * 1.2;
+          put('pillar', x, h - 0.4, y, rad, z, rad, ry, tilt * 0.4, rockRgb(hue * 0.6));
+          colliders.push({ x, y, r: rad * 0.95 });
+        } else if (kind === 'vent') {
+          const z = 1.5 + sc * 2.6;
+          put('vent', x, h - 0.4, y, z, z * 0.95, z, ry, 0);
+          put('magma', x, h - 0.52 + z * 0.95, y, z * 0.25, z * 0.14, z * 0.25, 0, 0);
+          colliders.push({ x, y, r: z * 0.82 });
+          if (dist(x, y, cx, cy) < 160 && this.activeVents.length < 16) {
+            this.activeVents.push({ x, h: h + z * 0.9, y });
+          }
+        }
+      }
+    }
+    for (const k in this.inst) {
+      const im = this.inst[k];
+      im.count = counts[k];
+      im.instanceMatrix.needsUpdate = true;
+      if (im.instanceColor) im.instanceColor.needsUpdate = true;
+    }
+  },
+
+  // ---- Construção da cena planetária 3D ----
+  skyParams(p, d) {
+    const atmo = p.type.atmo.map(v => v / 255);
+    const k = p.typeKey;
+    const st = p.star.type;
+    const sun = mixRgb(st.glow, [255, 255, 255], 0.4).map(v => v / 255);
+    const pal = makePalette(p.type.palette);
+    const ground = pal(0.5).map(v => (v / 255) * 0.45);
+    let o;
+    if (d.pressure < 0.12) {
+      o = { zenith: [0.004, 0.006, 0.014], horizon: atmo.map(v => v * 0.12 + 0.016), fogNear: 180, fogFar: 540, haze: 0.15, stars: 1, sunI: 1.75, hemiI: 0.52 };
+    } else if (k === 'toxico') {
+      o = { zenith: [0.38, 0.38, 0.11], horizon: [0.76, 0.72, 0.34], fogNear: 18, fogFar: 240, haze: 1, stars: 0, sunI: 0.9, hemiI: 0.78 };
+    } else if (k === 'vulcanico') {
+      o = { zenith: [0.13, 0.045, 0.03], horizon: [0.52, 0.22, 0.1], fogNear: 50, fogFar: 340, haze: 0.85, stars: 0.18, sunI: 1.05, hemiI: 0.58 };
+    } else {
+      const thick = clamp((d.pressure - 0.12) / 2, 0, 1);
+      o = {
+        zenith: mixRgb(atmo, [0.04, 0.11, 0.28], 0.48).map(v => v * 0.78),
+        horizon: mixRgb(atmo, [1, 1, 1], 0.42),
+        fogNear: lerp(120, 55, thick), fogFar: lerp(540, 380, thick), haze: 0.72, stars: k === 'gelado' || k === 'cristalino' ? 0.25 : 0.04, sunI: 1.2, hemiI: 0.55,
+      };
+    }
+    o.sun = st.blackhole ? [1, 0.55, 0.25] : sun;
+    if (st.blackhole) o.sunI *= 0.45;
+    o.ground = ground;
+    o.hemiSky = mixRgb(mixRgb(o.horizon, o.zenith, 0.4).map(v => Math.min(1, v * 1.3)), [0.42, 0.45, 0.52], 0.45);
+    return o;
+  },
+
+  build(s, rng) {
+    const T = THREE, p = s.p, d = s.d;
+    this.building = s;
+    const scene = (this.scene = new T.Scene());
+    this.camera = new T.PerspectiveCamera(62, 1, 0.1, 3600);
+    this.v = new T.Vector3();
+    this.v2 = new T.Vector3();
+    this.m4 = new T.Matrix4();
+    this.q = new T.Quaternion();
+    this.e = new T.Euler();
+    this.s3 = new T.Vector3();
+    this.col = new T.Color();
+    this.resize();
+    const sky = (this.sky = this.skyParams(p, d));
+    const horizon = new T.Color(...sky.horizon);
+    scene.fog = new T.Fog(horizon, sky.fogNear, sky.fogFar);
+    this.pal = makePalette(p.type.palette);
+
+    // Céu + Anéis Equatoriais
+    const el = rng.range(0.36, 0.95), az = rng.range(0, TAU);
+    this.sunDir = new T.Vector3(Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)).normalize();
+    const ang = clamp((p.star.r / p.orbitR) * 0.25, 0.012, 0.06);
+    const lat = 0.25 + (p.seed % 50) / 100;
+    const ringRgb = p.typeKey === 'cristalino' ? [205, 175, 255] : p.typeKey === 'gelado' ? [210, 238, 255] : [234, 212, 180];
+    this.skyMat = new T.ShaderMaterial({
+      uniforms: {
+        zenith: { value: new T.Color(...sky.zenith) }, horizon: { value: horizon.clone() }, sunDir: { value: this.sunDir },
+        sunCol: { value: new T.Color(...sky.sun) }, sunSize: { value: 1 - Math.cos(ang) }, haze: { value: sky.haze },
+        stars: { value: sky.stars }, bh: { value: p.star.type.blackhole ? 1 : 0 }, time: { value: 0 },
+        ringN: { value: new T.Vector3(0, Math.sin(lat), Math.cos(lat)) }, ringOn: { value: p.rings ? 1 : 0 },
+        ringCol: { value: new T.Color(...ringRgb.map(v => (v / 255) * 0.85)) },
+      },
+      vertexShader: SURF_SKY_VERT, fragmentShader: SURF_SKY_FRAG, side: T.BackSide, depthWrite: false,
+    });
+    this.skyDome = new T.Mesh(new T.SphereGeometry(2200, 32, 16), this.skyMat);
+    this.skyDome.renderOrder = -2;
+    this.skyDome.frustumCulled = false;
+    scene.add(this.skyDome);
+
+    // Luas e Planetas-Irmãos gigantes pendurados no céu alienígena (iluminados em fase crescente!)
+    this.skyBodies = new T.Group();
+    this.skyBodies.renderOrder = -1;
+    const [psx, psy] = G.world.sectorOf(p.star.x, p.star.y);
+    const sysSec = G.world.peekSector(psx, psy);
+    const siblings = sysSec.planets.filter(x => x.id !== p.id);
+    const bodiesToBuild = [];
+    if (p.moons && p.moons.length) {
+      bodiesToBuild.push({ r: 95, col: p.moons[0].color, band: '#e6edf8', rings: false, el: rng.range(0.32, 0.72), az: az + rng.range(1.2, 2.6) });
+    }
+    if (siblings.length) {
+      const sib = siblings.reduce((a, b) => (!a || b.r > a.r ? b : a), null);
+      const sp0 = sib.type.palette[1][1], sp1 = sib.type.palette[sib.type.palette.length - 1][1];
+      bodiesToBuild.push({ r: sib.typeKey === 'gasoso' ? 145 : 75, col: sp0, band: sp1, rings: sib.rings, seed: sib.seed, el: rng.range(0.24, 0.58), az: az - rng.range(1.3, 2.5) });
+    }
+    for (const sb of bodiesToBuild) {
+      const distSky = 1550;
+      const bx = Math.cos(sb.el) * Math.cos(sb.az) * distSky;
+      const by = Math.sin(sb.el) * distSky;
+      const bz = Math.cos(sb.el) * Math.sin(sb.az) * distSky;
+      const bMat = new T.ShaderMaterial({
+        uniforms: {
+          sunDir: { value: this.sunDir },
+          baseCol: { value: new T.Color(sb.col) },
+          bandCol: { value: new T.Color(sb.band) },
+          skyHaze: { value: horizon },
+        },
+        vertexShader: WORLD_VERT, fragmentShader: SKY_BODY_FRAG,
+        transparent: true, depthWrite: false, fog: false,
+      });
+      const bm = new T.Mesh(new T.SphereGeometry(sb.r, 32, 22), bMat);
+      bm.position.set(bx, by, bz);
+      this.skyBodies.add(bm);
+      if (sb.rings) {
+        const rt = new T.CanvasTexture(ringCanvas(sb.seed || 77, [220, 210, 190]));
+        const rm = new T.Mesh(new T.RingGeometry(sb.r * 1.35, sb.r * 2.2, 64, 1),
+          new T.MeshBasicMaterial({ map: rt, transparent: true, opacity: 0.72, side: T.DoubleSide, depthWrite: false, fog: false }));
+        rm.position.copy(bm.position);
+        rm.rotation.set(-Math.PI / 2 + 0.45, 0.3, 0.2);
+        this.skyBodies.add(rm);
+      }
+    }
+    scene.add(this.skyBodies);
+
+    // Auroras polares animadas em mundos gelados, cristalinos, oceânicos e exuberantes
+    this.auroraMat = null;
+    if (['gelado', 'cristalino', 'exuberante', 'oceanico'].includes(p.typeKey)) {
+      const aCols = p.typeKey === 'cristalino' ? [0xb48cff, 0x6fe3ff] : p.typeKey === 'gelado' ? [0x58f2b8, 0x7b8cff] : [0x62f5a8, 0x4ad4ff];
+      this.auroraMat = new T.ShaderMaterial({
+        uniforms: {
+          time: { value: 0 },
+          colA: { value: new T.Color(aCols[0]) },
+          colB: { value: new T.Color(aCols[1]) },
+          fade: { value: 1 },
+        },
+        vertexShader: WORLD_VERT, fragmentShader: AURORA_FRAG,
+        blending: T.AdditiveBlending, transparent: true, side: T.DoubleSide, depthWrite: false, fog: false,
+      });
+      const aGeo = new T.CylinderGeometry(1150, 1320, 380, 72, 1, true);
+      const aurora = new T.Mesh(aGeo, this.auroraMat);
+      aurora.position.y = 520;
+      aurora.renderOrder = -1;
+      this.skyBodies.add(aurora);
+    }
+
+    // Luzes + Sombras Dinâmicas Suaves acompanhando o jogador/nave!
+    const sunLight = (this.sunLight = new T.DirectionalLight(new T.Color(...sky.sun), sky.sunI));
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.width = 1024;
+    sunLight.shadow.mapSize.height = 1024;
+    sunLight.shadow.camera.near = 5;
+    sunLight.shadow.camera.far = 260;
+    const scR = 68;
+    sunLight.shadow.camera.left = -scR; sunLight.shadow.camera.right = scR;
+    sunLight.shadow.camera.top = scR; sunLight.shadow.camera.bottom = -scR;
+    sunLight.shadow.bias = -0.0012;
+    scene.add(sunLight);
+    scene.add(sunLight.target);
+
+    this.hemi = new T.HemisphereLight(new T.Color(...sky.hemiSky), new T.Color(...sky.ground), sky.hemiI);
+    scene.add(this.hemi);
+
+    this.cZen = new T.Color(...sky.zenith);
+    this.cHor = horizon.clone();
+    this.cZenSp = new T.Color(0.004, 0.006, 0.014);
+    this.cHorSp = new T.Color(0.01, 0.013, 0.024);
+    this.sunSize0 = this.skyMat.uniforms.sunSize.value;
+    this.skyK = -1;
+
+    // Terreno com normais suaves, UVs mundiais, microdetalhe procedural + bump-map e recebimento de sombras
+    const n = SURF_SEG + 1;
+    const pos = new Float32Array(n * n * 3), nor = new Float32Array(n * n * 3);
+    const col = new Float32Array(n * n * 3), uvs = new Float32Array(n * n * 2);
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        const o = (j * n + i) * 3;
+        pos[o] = (i - SURF_SEG / 2) * SURF_STEP;
+        pos[o + 2] = (j - SURF_SEG / 2) * SURF_STEP;
+        nor[o + 1] = 1;
+      }
+    }
+    const idx = new Uint32Array(SURF_SEG * SURF_SEG * 6);
+    let q = 0;
+    for (let j = 0; j < SURF_SEG; j++) {
+      for (let i = 0; i < SURF_SEG; i++) {
+        const a = j * n + i, b = a + 1, c = a + n, dd = c + 1;
+        idx[q++] = a; idx[q++] = c; idx[q++] = dd;
+        idx[q++] = a; idx[q++] = dd; idx[q++] = b;
+      }
+    }
+    const tg = (this.tGeo = new T.BufferGeometry());
+    tg.setAttribute('position', new T.BufferAttribute(pos, 3).setUsage(T.DynamicDrawUsage));
+    tg.setAttribute('normal', new T.BufferAttribute(nor, 3).setUsage(T.DynamicDrawUsage));
+    tg.setAttribute('color', new T.BufferAttribute(col, 3).setUsage(T.DynamicDrawUsage));
+    tg.setAttribute('uv', new T.BufferAttribute(uvs, 2).setUsage(T.DynamicDrawUsage));
+    tg.setIndex(new T.BufferAttribute(idx, 1));
+
+    const icy = p.typeKey === 'gelado' || p.typeKey === 'cristalino';
+    this.detailTex = new T.CanvasTexture(this.makeDetailTex(p));
+    this.detailTex.wrapS = this.detailTex.wrapT = T.RepeatWrapping;
+    this.detailTex.anisotropy = 4;
+
+    this.terrain = new T.Mesh(tg, new T.MeshStandardMaterial({
+      vertexColors: true,
+      map: this.detailTex,
+      bumpMap: this.detailTex,
+      bumpScale: icy ? 0.45 : 0.65,
+      roughness: icy ? 0.36 : 0.88,
+      metalness: p.typeKey === 'cristalino' ? 0.22 : 0.04,
+    }));
+    this.terrain.receiveShadow = true;
+    this.terrain.frustumCulled = false;
+    scene.add(this.terrain);
+
+    // Anel de horizonte distante para nunca mostrar borda do terreno em grandes altitudes
+    const skCol = this.pal(0.45).map(v => v / 255);
+    const skGeo = new T.RingGeometry(SURF_SIZE * 0.48, 3200, 48, 1);
+    skGeo.rotateX(-Math.PI / 2);
+    this.skirt = new T.Mesh(skGeo, new T.MeshLambertMaterial({ color: new T.Color(...skCol) }));
+    this.skirt.frustumCulled = false;
+    scene.add(this.skirt);
+
+    this.hs = null;
+    this.gcx = this.gcy = 0;
+
+    // Oceano, lava ou ácido com shader animado customizado!
+    this.liquid = null;
+    this.liqMat = null;
+    const liq = this.spec.liquid;
+    if (liq) {
+      const g = new T.PlaneGeometry(SURF_SIZE * 2.4, SURF_SIZE * 2.4, 88, 88);
+      g.rotateX(-Math.PI / 2);
+      const kindNum = liq.kind === 'lava' ? 1 : liq.kind === 'acid' ? 2 : 0;
+      const baseC = p.typeKey === 'exuberante' ? [0.12, 0.55, 0.64] : [0.1, 0.42, 0.68];
+      const deepC = p.typeKey === 'exuberante' ? [0.03, 0.19, 0.3] : [0.02, 0.12, 0.28];
+      this.liqMat = new T.ShaderMaterial({
+        uniforms: {
+          time: { value: 0 }, kind: { value: kindNum },
+          baseCol: { value: new T.Color(...baseC) },
+          deepCol: { value: new T.Color(...deepC) },
+          sunDir: { value: this.sunDir },
+          sunCol: { value: new T.Color(...sky.sun) },
+          fogColor: { value: scene.fog.color },
+          fogNear: { value: scene.fog.near },
+          fogFar: { value: scene.fog.far },
+        },
+        vertexShader: LIQUID_VERT, fragmentShader: LIQUID_FRAG,
+        transparent: liq.kind !== 'lava',
+      });
+      this.liquid = new T.Mesh(g, this.liqMat);
+      this.liquid.frustumCulled = false;
+      scene.add(this.liquid);
+    }
+
+    // Objetos espalhados (instanciados com projeção de sombras)
+    this.inst = {};
+    const P = this.props;
+    const addInst = (key, geo, mat, cap, colored, shadow = true) => {
+      const im = new T.InstancedMesh(geo, mat, cap);
+      im.frustumCulled = false;
+      im.castShadow = shadow;
+      im.receiveShadow = shadow;
+      if (colored) {
+        for (let i = 0; i < cap; i++) im.setColorAt(i, this.col.set(0xffffff));
+        im.instanceColor.needsUpdate = true;
+      }
+      im.count = 0;
+      scene.add(im);
+      this.inst[key] = im;
+    };
+    {
+      const g = new T.IcosahedronGeometry(1, 1);
+      const pa = g.attributes.position, N = makeNoise(p.seed + 5);
+      for (let i = 0; i < pa.count; i++) {
+        const x = pa.getX(i), y = pa.getY(i), z = pa.getZ(i);
+        const k = 0.74 + N.noise3(x * 1.8 + 3, y * 1.8, z * 1.8) * 0.52;
+        pa.setXYZ(i, x * k, y * k, z * k);
+      }
+      g.computeVertexNormals();
+      addInst('rock', g, new T.MeshStandardMaterial({ color: 0xffffff, flatShading: true, roughness: 0.9 }), 1100, true);
+    }
+    if (P.tree) {
+      const tg2 = new T.CylinderGeometry(0.18, 0.36, 1, 7);
+      tg2.translate(0, 0.5, 0);
+      addInst('trunk', tg2, new T.MeshStandardMaterial({ color: 0x4d3626, flatShading: true, roughness: 0.9 }), 1100, false);
+      addInst('crown', new T.IcosahedronGeometry(1, 1), new T.MeshStandardMaterial({ color: 0xffffff, flatShading: true, roughness: 0.8 }), 1600, true);
+      this.treePal = p.typeKey === 'exuberante'
+        ? [[36, 118, 52], [62, 152, 56], [28, 96, 68], [72, 162, 96], [38, 134, 118]]
+        : [[58, 134, 72], [82, 154, 62], [48, 115, 92]];
+    }
+    if (P.glow) {
+      const sg = new T.CylinderGeometry(0.06, 0.1, 1, 6);
+      sg.translate(0, 0.5, 0);
+      addInst('stalk', sg, new T.MeshStandardMaterial({ color: 0x3a5e62, roughness: 0.75 }), 550, false, false);
+      addInst('cap', new T.SphereGeometry(1, 12, 6, 0, TAU, 0, Math.PI / 1.8), new T.MeshStandardMaterial({ color: 0xffffff, emissive: 0x3890b8, emissiveIntensity: 1.15, roughness: 0.35 }), 550, true, false);
+    }
+    if (P.crystal) {
+      const cg = new T.CylinderGeometry(0.05, 0.85, 1, 6);
+      cg.translate(0, 0.5, 0);
+      addInst('crystal', cg, new T.MeshStandardMaterial({ color: 0xffffff, emissive: 0x482688, emissiveIntensity: 0.78, flatShading: true, roughness: 0.14, metalness: 0.35, transparent: true, opacity: 0.93 }), 950, true);
+      this.crysPal = [[165, 120, 255], [90, 220, 240], [230, 210, 255], [120, 95, 235]];
+    }
+    if (P.spire) {
+      const g = new T.ConeGeometry(1, 1, 6);
+      g.translate(0, 0.5, 0);
+      addInst('spire', g, new T.MeshStandardMaterial({ color: 0xd4ebff, flatShading: true, roughness: 0.25, metalness: 0.15 }), 450, false);
+    }
+    if (P.pillar) {
+      const g = new T.CylinderGeometry(0.75, 1.05, 1, 7);
+      g.translate(0, 0.5, 0);
+      addInst('pillar', g, new T.MeshStandardMaterial({ color: 0xffffff, flatShading: true, roughness: 0.92 }), 300, true);
+    }
+    if (P.vent) {
+      const g = new T.ConeGeometry(1, 1, 8);
+      g.translate(0, 0.5, 0);
+      const vc = p.typeKey === 'gelado' ? 0x8fb4d8 : 0x241a16;
+      const mc = p.typeKey === 'toxico' ? 0xd8e65a : p.typeKey === 'gelado' ? 0x9fe8ff : 0xff7a2a;
+      addInst('vent', g, new T.MeshStandardMaterial({ color: vc, flatShading: true, roughness: 0.9 }), 180, false);
+      addInst('magma', new T.SphereGeometry(1, 10, 6), new T.MeshBasicMaterial({ color: mc }), 180, false, false);
+    }
+
+    // Nave Andorinha em voo atmosférico / pousada
+    const shipG = (this.ship = new T.Group());
+    const body = R3.shipInner.clone();
+    body.position.set(0, 1.9, 0);
+    body.rotation.set(0, 0, 0);
+    body.scale.setScalar(0.55);
+    this.rearFlames = [];
+    body.traverse(o => {
+      o.visible = !(o.material === R3.flameMat || o.isSprite);
+      if (o.material === R3.flameMat) this.rearFlames.push(o);
+    });
+    shipG.add(body);
+    this.shipBody = body;
+    const own = new T.Group();
+    this.gear = new T.Group();
+    own.add(this.gear);
+    const legMat = new T.MeshStandardMaterial({ color: 0x3a4560, metalness: 0.5, roughness: 0.5 });
+    const legGeo = new T.CylinderGeometry(0.14, 0.2, 2, 6);
+    legGeo.translate(0, 1, 0);
+    for (const [lx, lz] of [[4, 0], [-3.5, -3.6], [-3.5, 3.6]]) {
+      const leg = new T.Mesh(legGeo, legMat);
+      leg.position.set(lx, -0.1, lz);
+      this.gear.add(leg);
+    }
+    const jet = new T.ConeGeometry(1, 1, 14, 1, true);
+    jet.rotateX(Math.PI);
+    jet.translate(0, -0.5, 0);
+    this.jet = new T.Mesh(jet, new T.MeshBasicMaterial({ color: 0xffaa50, blending: T.AdditiveBlending, transparent: true, depthWrite: false, side: T.DoubleSide }));
+    this.jet.position.y = 1.4;
+    own.add(this.jet);
+    this.jetGlow = R3.sprite(0xffb547, 14, 0.8);
+    this.jetGlow.position.y = 0.5;
+    own.add(this.jetGlow);
+    this.plasma = R3.sprite(0xff8a3c, 30, 0);
+    this.plasma.position.set(2, 0.5, 0);
+    own.add(this.plasma);
+    const pcGeo = new T.ConeGeometry(1, 1, 14, 1, true);
+    pcGeo.translate(0, 0.5, 0);
+    pcGeo.rotateZ(Math.PI / 2);
+    this.plasmaCone = new T.Mesh(pcGeo, new T.MeshBasicMaterial({ color: 0xffb060, blending: T.AdditiveBlending, transparent: true, opacity: 0, depthWrite: false, side: T.DoubleSide }));
+    this.plasmaCone.position.set(-9, 1.4, 0);
+    own.add(this.plasmaCone);
+    this.plasmaLight = new T.PointLight(0xff9a4a, 0, 110);
+    this.plasmaLight.position.set(0, 4, 0);
+    own.add(this.plasmaLight);
+    const rGeo = new T.RingGeometry(0.55, 1, 48);
+    rGeo.rotateX(-Math.PI / 2);
+    this.ring = new T.Mesh(rGeo, new T.MeshBasicMaterial({ color: 0xcbb27a, blending: T.AdditiveBlending, transparent: true, opacity: 0, depthWrite: false, side: T.DoubleSide }));
+    this.ring.visible = false;
+    scene.add(this.ring);
+    shipG.add(own);
+    shipG.rotation.y = -s.shipA;
+    scene.add(shipG);
+    this.fixedColliders = [{ x: s.shipX, y: s.shipY, r: 6 }];
+
+    this.buildAstronaut();
+    this.buildSamples(s);
+    if (s.missionPod) this.buildMissionPod(s);
+    if (s.ruins) this.buildRuins(s);
+    if (s.fauna.length) this.buildFauna(s);
+    if (s.fliers.length) this.buildFliers(s);
+    this.buildWeather(p, d);
+    if (hasClouds(p) || d.pressure >= 0.6) this.buildClouds(s, rng);
+    this.buildSparks();
+  },
+
+  buildAstronaut() {
+    const T = THREE;
+    const g = new T.Group();
+    const suit = new T.MeshStandardMaterial({ color: 0xe8ecf2, roughness: 0.55, metalness: 0.08 });
+    const dark = new T.MeshStandardMaterial({ color: 0x262e40, roughness: 0.65 });
+    const amber = new T.MeshStandardMaterial({ color: 0xffb547, emissive: 0xffb547, emissiveIntensity: 0.55 });
+    const visor = new T.MeshStandardMaterial({ color: 0x0a1828, metalness: 0.92, roughness: 0.12, emissive: 0x6fe3ff, emissiveIntensity: 0.35 });
+    const add = (geo, mat, x, y, z, sx = 1, sy = 1, sz = 1, parent = g) => {
+      const m = new T.Mesh(geo, mat);
+      m.position.set(x, y, z);
+      m.scale.set(sx, sy, sz);
+      m.castShadow = true;
+      parent.add(m);
+      return m;
+    };
+    const sph = new T.SphereGeometry(1, 16, 12);
+    add(new T.CylinderGeometry(0.3, 0.27, 0.66, 12), suit, 0, 1.08, 0);
+    add(sph, suit, 0, 0.74, 0, 0.29, 0.17, 0.25);
+    add(sph, suit, 0, 1.62, 0, 0.26, 0.26, 0.26);
+    add(sph, visor, 0.11, 1.63, 0, 0.18, 0.15, 0.2);
+    // Mochila de suporte vital + bocais duplos do Propulsor EVA Jetpack
+    add(new T.BoxGeometry(0.25, 0.52, 0.44), dark, -0.29, 1.12, 0);
+    for (const nz of [-0.14, 0.14]) {
+      add(new T.CylinderGeometry(0.045, 0.07, 0.14, 8), dark, -0.34, 0.82, nz);
+    }
+    add(new T.BoxGeometry(0.05, 0.08, 0.3), amber, 0.29, 1.2, 0);
+
+    // Chamas azuis dos bocais do Jetpack (visíveis durante voo EVA em solo)
+    const jCone = new T.ConeGeometry(0.08, 0.55, 8, 1, true);
+    jCone.rotateX(Math.PI);
+    jCone.translate(0, -0.27, 0);
+    const jMat = new T.MeshBasicMaterial({ color: 0x6fe3ff, blending: T.AdditiveBlending, transparent: true, opacity: 0.85, depthWrite: false, side: T.DoubleSide });
+    this.evaFlames = new T.Group();
+    for (const nz of [-0.14, 0.14]) {
+      const jf = new T.Mesh(jCone, jMat);
+      jf.position.set(-0.34, 0.76, nz);
+      this.evaFlames.add(jf);
+    }
+    this.evaFlames.visible = false;
+    g.add(this.evaFlames);
+
+    const limb = (y, z, w, len, mat) => {
+      const pivot = new T.Group();
+      pivot.position.set(0, y, z);
+      const geo = new T.BoxGeometry(w, len, w);
+      geo.translate(0, -len / 2, 0);
+      const m = new T.Mesh(geo, mat);
+      m.castShadow = true;
+      pivot.add(m);
+      g.add(pivot);
+      return pivot;
+    };
+    this.legs = [limb(0.72, 0.13, 0.17, 0.72, suit), limb(0.72, -0.13, 0.17, 0.72, suit)];
+    this.arms = [limb(1.36, 0.38, 0.13, 0.6, suit), limb(1.36, -0.38, 0.13, 0.6, suit)];
+    for (const leg of this.legs) add(new T.BoxGeometry(0.28, 0.12, 0.2), dark, 0.04, -0.68, 0, 1, 1, 1, leg);
+    this.astro = g;
+    this.scene.add(g);
+    const sg = new T.CircleGeometry(0.55, 18);
+    sg.rotateX(-Math.PI / 2);
+    this.shadow = new T.Mesh(sg, new T.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.35, depthWrite: false }));
+    this.scene.add(this.shadow);
+  },
+
+  buildSamples(s) {
+    const T = THREE;
+    const core = new T.OctahedronGeometry(0.45, 0);
+    const beam = new T.CylinderGeometry(0.1, 0.1, 44, 6, 1, true);
+    beam.translate(0, 22, 0);
+    const colors = { geo: 0x6fe3ff, bio: 0x7be3a0, relic: 0xb48cff };
+    for (const m of s.samples) {
+      const g = new T.Group();
+      const c = colors[m.kind];
+      m.core = new T.Mesh(core, new T.MeshBasicMaterial({ color: c }));
+      m.core.scale.set(1, 1.5, 1);
+      g.add(m.core);
+      g.add(new T.Mesh(beam, new T.MeshBasicMaterial({ color: c, blending: T.AdditiveBlending, transparent: true, opacity: m.kind === 'relic' ? 0.42 : 0.26, depthWrite: false, fog: false })));
+      g.add(R3.sprite(c, m.kind === 'relic' ? 6.5 : 3.8, 0.9));
+      m.group = g;
+      g.visible = !m.got;
+      this.scene.add(g);
+    }
+  },
+
+  // Sonda Científica / Cápsula Perdida da Guilda (Missão de Expedição Planetária)
+  buildMissionPod(s) {
+    const T = THREE, P = s.missionPod, h = this.spec.height(P.x, P.y);
+    const g = new T.Group();
+    g.position.set(P.x, h, P.y);
+    const metal = new T.MeshStandardMaterial({ color: 0xd6e0f0, metalness: 0.65, roughness: 0.35 });
+    const dark = new T.MeshStandardMaterial({ color: 0x26324a, metalness: 0.6, roughness: 0.5 });
+    const solar = new T.MeshStandardMaterial({ color: 0x163868, metalness: 0.5, roughness: 0.25, emissive: 0x0a2244 });
+
+    const body = new T.Mesh(new T.CylinderGeometry(1.1, 1.45, 2.2, 12), metal);
+    body.position.y = 1.05;
+    body.rotation.z = 0.16;
+    body.castShadow = true;
+    g.add(body);
+    const cap = new T.Mesh(new T.SphereGeometry(1.1, 14, 10, 0, TAU, 0, Math.PI / 2), dark);
+    cap.position.set(-0.18, 2.1, 0);
+    cap.rotation.z = 0.16;
+    g.add(cap);
+    for (const sgn of [-1, 1]) {
+      const wing = new T.Mesh(new T.BoxGeometry(2.6, 0.08, 1.1), solar);
+      wing.position.set(sgn * 2.1, 1.3 + sgn * 0.2, 0);
+      wing.rotation.z = 0.16 + sgn * 0.12;
+      wing.castShadow = true;
+      g.add(wing);
+    }
+    const mast = new T.Mesh(new T.CylinderGeometry(0.06, 0.08, 2.2, 6), dark);
+    mast.position.set(-0.3, 3.1, 0);
+    g.add(mast);
+
+    // Feixe luminoso esmeralda de socorro subindo 65 m no céu
+    const beamG = new T.CylinderGeometry(0.18, 0.18, 65, 8, 1, true);
+    beamG.translate(0, 32.5, 0);
+    P.beam = new T.Mesh(beamG, new T.MeshBasicMaterial({ color: 0x7be3a0, blending: T.AdditiveBlending, transparent: true, opacity: 0.42, depthWrite: false, fog: false }));
+    g.add(P.beam);
+    P.beacon = R3.sprite(0x7be3a0, 5.5, 0.95);
+    P.beacon.position.set(-0.3, 4.2, 0);
+    g.add(P.beacon);
+
+    P.group = g;
+    this.fixedColliders.push({ x: P.x, y: P.y, r: 2.1 });
+    this.scene.add(g);
+  },
+
+  buildRuins(s) {
+    const T = THREE, R = s.ruins, H = this.spec.height;
+    const rng = makeRng(hash32(this.seed, 31));
+    const stone = new T.MeshStandardMaterial({ color: new T.Color(...mixRgb(this.pal(0.8), [150, 145, 135], 0.6).map(v => v / 255)), flatShading: true, roughness: 0.88 });
+    const glyph = new T.MeshStandardMaterial({ color: 0x15121c, emissive: 0xb48cff, emissiveMap: R3.tGlyph, emissiveIntensity: 1.3, roughness: 0.35, metalness: 0.55 });
+    const g = new T.Group();
+    const box = (w, h, d, x, y, mat = stone, ry = 0, rz = 0) => {
+      const m = new T.Mesh(new T.BoxGeometry(w, h, d), mat);
+      m.position.set(x, H(x, y) + h / 2 - 0.8, y);
+      m.rotation.set(0, ry, rz);
+      m.castShadow = true;
+      m.receiveShadow = true;
+      g.add(m);
+      return m;
+    };
+    const base = H(R.x, R.y);
+    [[15, 2.4], [10.6, 2.4], [6.4, 2.4]].forEach(([w, h], i) => {
+      const m = new T.Mesh(new T.BoxGeometry(w, h, w), stone);
+      m.position.set(R.x, base - 0.8 + h / 2 + i * h, R.y);
+      m.castShadow = m.receiveShadow = true;
+      g.add(m);
+    });
+    const ob = new T.Mesh(new T.BoxGeometry(1.7, 12, 1.7), glyph);
+    ob.position.set(R.x, base - 0.8 + 3 * 2.4 + 6.0, R.y);
+    ob.castShadow = true;
+    g.add(ob);
+    this.obelisk = ob;
+    // Anel energético flutuante em torno do obelisco
+    this.ruinRing = new T.Mesh(new T.TorusGeometry(3.4, 0.08, 8, 48), new T.MeshBasicMaterial({ color: 0xb48cff, transparent: true, opacity: 0.75 }));
+    this.ruinRing.position.set(R.x, base + 11.5, R.y);
+    this.ruinRing.rotation.x = Math.PI / 2;
+    g.add(this.ruinRing);
+
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * TAU, x = R.x + Math.cos(a) * 18, y = R.y + Math.sin(a) * 18;
+      if (rng.chance(0.28)) {
+        const m = box(1.6, 1.6, rng.range(6, 9), x, y, stone, -a + rng.range(-0.4, 0.4));
+        m.position.y = H(x, y) + 0.3;
+      } else {
+        box(1.6, rng.range(5, 11.5), 1.6, x, y, stone, rng.range(0, 1), rng.range(-0.08, 0.08));
+        this.fixedColliders.push({ x, y, r: 1.2 });
+      }
+    }
+    for (const sgn of [1, -1]) {
+      const ax = R.x + sgn * 30, ay = R.y + rng.range(-6, 6);
+      for (const o of [-3, 3]) {
+        box(1.4, 7, 1.4, ax, ay + o);
+        this.fixedColliders.push({ x: ax, y: ay + o, r: 1.1 });
+      }
+      const top = new T.Mesh(new T.BoxGeometry(1.6, 1.4, 8.6), stone);
+      top.position.set(ax, Math.max(H(ax, ay - 3), H(ax, ay + 3)) + 6.9, ay);
+      top.castShadow = true;
+      g.add(top);
+    }
+    this.fixedColliders.push({ x: R.x, y: R.y, r: 7.6 });
+    this.scene.add(g);
+  },
+
+  buildFauna(s) {
+    const T = THREE;
+    const sph = new T.SphereGeometry(1, 14, 10);
+    const legGeo = new T.BoxGeometry(0.12, 0.9, 0.12);
+    legGeo.translate(0, -0.45, 0);
+    for (const f of s.fauna) {
+      const mat = new T.MeshStandardMaterial({ color: new T.Color(...f.color.map(v => v / 255)), roughness: 0.55 });
+      const dark = new T.MeshStandardMaterial({ color: new T.Color(...f.color.map(v => v / 510)), roughness: 0.8 });
+      const g = new T.Group();
+      const body = new T.Mesh(sph, mat);
+      body.scale.set(1.25, 0.52, 0.68);
+      body.castShadow = true;
+      g.add(body);
+      const crest = new T.Mesh(new T.ConeGeometry(0.18, 0.7, 5), dark);
+      crest.position.set(0.3, 0.6, 0);
+      crest.rotation.z = 0.4;
+      g.add(crest);
+      const head = new T.Mesh(sph, mat);
+      head.scale.set(0.4, 0.33, 0.33);
+      head.position.set(1.22, 0.22, 0);
+      g.add(head);
+      for (const z of [-0.11, 0.11]) {
+        const eye = new T.Mesh(sph, new T.MeshBasicMaterial({ color: 0xffe6a0 }));
+        eye.scale.setScalar(0.065);
+        eye.position.set(1.54, 0.31, z);
+        g.add(eye);
+      }
+      f.legs = [];
+      for (let i = 0; i < 6; i++) {
+        const leg = new T.Group();
+        leg.position.set(-0.7 + (i % 3) * 0.7, -0.2, i < 3 ? 0.42 : -0.42);
+        leg.add(new T.Mesh(legGeo, dark));
+        g.add(leg);
+        f.legs.push(leg);
+      }
+      g.scale.setScalar(f.size);
+      f.g = g;
+      this.scene.add(g);
+    }
+  },
+
+  // Arraias voadoras alienígenas planando em bandos pelo céu
+  buildFliers(s) {
+    const T = THREE;
+    const wingGeo = new T.BoxGeometry(1.1, 0.08, 2.2);
+    wingGeo.translate(0, 0, 1.1);
+    for (const fl of s.fliers) {
+      const g = new T.Group();
+      const mat = new T.MeshStandardMaterial({
+        color: new T.Color(...fl.color.map(v => v / 255)),
+        emissive: new T.Color(...fl.color.map(v => v / 900)),
+        roughness: 0.45,
+      });
+      const core = new T.Mesh(new T.SphereGeometry(0.65, 12, 8), mat);
+      core.scale.set(1.8, 0.35, 0.7);
+      g.add(core);
+      const tail = new T.Mesh(new T.ConeGeometry(0.12, 2.4, 6), mat);
+      tail.rotation.z = Math.PI / 2;
+      tail.position.x = -1.9;
+      g.add(tail);
+      const wL = new T.Group(), wR = new T.Group();
+      const mL = new T.Mesh(wingGeo, mat);
+      const mR = new T.Mesh(wingGeo, mat);
+      mR.scale.z = -1;
+      wL.add(mL); wR.add(mR);
+      g.add(wL, wR);
+      g.scale.setScalar(fl.size);
+      fl.g = g; fl.wL = wL; fl.wR = wR;
+      this.scene.add(g);
+    }
+  },
+
+  buildWeather(p, d) {
+    const T = THREE;
+    const lush = p.typeKey === 'exuberante' || d.life === 'flora' || d.life === 'fauna';
+    const W = {
+      gelado: [[0.9, 0.95, 1], [0.9, -1.7, 0.4], 0.12, 1200],
+      desertico: [[0.58, 0.44, 0.3], [5.5, 0.3, 1.6], 0.085, 800],
+      vulcanico: [[1, 0.45, 0.15], [0.4, 1.9, 0.3], 0.11, 700],
+      toxico: [[0.52, 0.58, 0.2], [0.3, -4.2, 0.2], 0.065, 950],
+      cristalino: [[0.65, 0.52, 1], [0, 0.24, 0], 0.075, 550],
+    }[p.typeKey] || (lush ? [[0.42, 0.92, 0.72], [0.2, 0.42, 0.1], 0.095, 600] : [[0.32, 0.32, 0.35], [0.5, 0, 0.2], 0.05, 320]);
+    const [color, vel, size, n] = W;
+    const box = [64, 32, 64], pos = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) { pos[i * 3] = Math.random() * box[0]; pos[i * 3 + 1] = Math.random() * box[1]; pos[i * 3 + 2] = Math.random() * box[2]; }
+    const g = new T.BufferGeometry();
+    g.setAttribute('position', new T.BufferAttribute(pos, 3));
+    this.wxMat = new T.ShaderMaterial({
+      uniforms: {
+        center: { value: new T.Vector3() }, box: { value: new T.Vector3(...box) }, vel: { value: new T.Vector3(...vel) },
+        time: { value: 0 }, size: { value: size }, pxScale: { value: this.focal }, color: { value: new T.Color(...color) },
+      },
+      vertexShader: SURF_WX_VERT, fragmentShader: SURF_WX_FRAG, blending: T.AdditiveBlending, depthWrite: false, transparent: true,
+    });
+    this.weather = new T.Points(g, this.wxMat);
+    this.weather.frustumCulled = false;
+    this.scene.add(this.weather);
+    this.wxCol0 = new T.Color(...color);
+  },
+
+  buildClouds(s, rng) {
+    const T = THREE;
+    this.cloudAlt = CLOUD_ALT;
+    const g = (this.clouds = new T.Group());
+    const tint = new T.Color(...mixRgb([255, 255, 255], this.sky.horizon.map(v => v * 255), 0.35).map(v => v / 255));
+    for (let i = 0; i < 38; i++) {
+      const m = new T.SpriteMaterial({ map: R3.tGlow, color: tint, transparent: true, opacity: rng.range(0.32, 0.64), depthWrite: false, fog: true, rotation: rng.range(0, TAU) });
+      const sp = new T.Sprite(m);
+      sp.position.set(s.shipX + rng.range(-850, 850), this.cloudAlt + rng.range(-28, 28), s.shipY + rng.range(-850, 850));
+      sp.scale.set(rng.range(200, 460), rng.range(40, 88), 1);
+      g.add(sp);
+    }
+    this.scene.add(g);
+  },
+
+  buildSparks() {
+    const T = THREE, N = (this.spkN = 360);
+    const g = new T.BufferGeometry();
+    this.spkPos = new Float32Array(N * 3);
+    this.spkVel = new Float32Array(N * 3);
+    this.spkCol = new Float32Array(N * 3);
+    this.spkSize = new Float32Array(N);
+    this.spkAlp = new Float32Array(N);
+    this.spkLife = new Float32Array(N);
+    this.spkMax = new Float32Array(N);
+    this.spkI = 0;
+    g.setAttribute('position', new T.BufferAttribute(this.spkPos, 3).setUsage(T.DynamicDrawUsage));
+    g.setAttribute('color', new T.BufferAttribute(this.spkCol, 3).setUsage(T.DynamicDrawUsage));
+    g.setAttribute('size', new T.BufferAttribute(this.spkSize, 1).setUsage(T.DynamicDrawUsage));
+    g.setAttribute('alpha', new T.BufferAttribute(this.spkAlp, 1).setUsage(T.DynamicDrawUsage));
+    this.spkMat = new T.ShaderMaterial({
+      uniforms: { pxScale: { value: this.focal || 500 } },
+      vertexShader: POINT_VERT, fragmentShader: POINT_FRAG,
+      blending: T.AdditiveBlending, depthWrite: false, transparent: true,
+    });
+    this.spk = new T.Points(g, this.spkMat);
+    this.spk.frustumCulled = false;
+    this.scene.add(this.spk);
+  },
+
+  spawnSpk(x, y, z, vx, vy, vz, life, size, r, g_, b) {
+    const i = (this.spkI = (this.spkI + 1) % this.spkN);
+    this.spkPos[i * 3] = x; this.spkPos[i * 3 + 1] = y; this.spkPos[i * 3 + 2] = z;
+    this.spkVel[i * 3] = vx; this.spkVel[i * 3 + 1] = vy; this.spkVel[i * 3 + 2] = vz;
+    this.spkCol[i * 3] = r; this.spkCol[i * 3 + 1] = g_; this.spkCol[i * 3 + 2] = b;
+    this.spkSize[i] = size;
+    this.spkLife[i] = this.spkMax[i] = life;
+    this.spkAlp[i] = 1;
+  },
+
+  updateSparks(dt) {
+    for (let i = 0; i < this.spkN; i++) {
+      if (this.spkLife[i] <= 0) { this.spkAlp[i] = 0; continue; }
+      this.spkLife[i] -= dt;
+      this.spkAlp[i] = Math.max(0, this.spkLife[i] / this.spkMax[i]);
+      this.spkPos[i * 3] += this.spkVel[i * 3] * dt;
+      this.spkPos[i * 3 + 1] += this.spkVel[i * 3 + 1] * dt;
+      this.spkPos[i * 3 + 2] += this.spkVel[i * 3 + 2] * dt;
+      this.spkVel[i * 3 + 1] += 18 * dt;
+    }
+    const at = this.spk.geometry.attributes;
+    at.position.needsUpdate = at.color.needsUpdate = at.size.needsUpdate = at.alpha.needsUpdate = true;
+  },
+
+  dustBurst() {
+    const s = G.surface;
+    s.ringT = 0.001;
+    const g = this.groundAt(s.shipX, s.shipY);
+    this.ring.position.set(s.shipX, g + 0.4, s.shipY);
+    const c = this.color(s.shipX, s.shipY, g, 0);
+    this.ring.material.color.setRGB(Math.min(1, c[0] / 180), Math.min(1, c[1] / 180), Math.min(1, c[2] / 180));
+    for (let i = 0; i < 28; i++) {
+      const a = Math.random() * TAU, sp = 7 + Math.random() * 18;
+      this.spawnSpk(s.shipX + Math.cos(a) * 2.5, g + 1.2, s.shipY + Math.sin(a) * 2.5,
+        Math.cos(a) * sp, 2 + Math.random() * 7, Math.sin(a) * sp,
+        0.7 + Math.random() * 0.8, 2.4, Math.min(1, c[0] / 200), Math.min(1, c[1] / 200), Math.min(1, c[2] / 200));
+    }
+  },
+
+  applySky() {
+    const s = G.surface;
+    if (!s || !this.skyMat) return;
+    const k = clamp((s.shipZ - SKY_T0) / (SKY_T1 - SKY_T0), 0, 1);
+    if (k === this.skyK) return;
+    this.skyK = k;
+    const u = this.skyMat.uniforms;
+    u.zenith.value.copy(this.cZen).lerp(this.cZenSp, k);
+    u.horizon.value.copy(this.cHor).lerp(this.cHorSp, k);
+    u.stars.value = lerp(this.sky.stars, 1, k);
+    u.haze.value = lerp(this.sky.haze, 0.02, k);
+    u.sunSize.value = this.sunSize0 * (1 - k * 0.5);
+    const f = this.scene.fog;
+    f.color.copy(this.cHor).lerp(this.cHorSp, k);
+    f.near = lerp(this.sky.fogNear, 700, k);
+    f.far = lerp(this.sky.fogFar, 3000, k);
+    if (this.liqMat) {
+      this.liqMat.uniforms.fogColor.value.copy(f.color);
+      this.liqMat.uniforms.fogNear.value = f.near;
+      this.liqMat.uniforms.fogFar.value = f.far;
+    }
+    if (this.auroraMat) this.auroraMat.uniforms.fade.value = 1 - k * 0.6;
+    this.hemi.intensity = lerp(this.sky.hemiI, 0.1, k);
+    if (this.wxMat) this.wxMat.uniforms.color.value.copy(this.wxCol0).multiplyScalar(1 - k * 0.85);
+  },
+
+  resize() {
+    if (!this.camera) return;
+    const w = window.innerWidth, h = window.innerHeight;
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.focal = (h * Math.min(2, window.devicePixelRatio || 1)) / 2 / Math.tan((this.camera.fov * Math.PI) / 360);
+    if (this.wxMat) this.wxMat.uniforms.pxScale.value = this.focal;
+    if (this.spkMat) this.spkMat.uniforms.pxScale.value = this.focal;
+  },
+
+  setFov(f) {
+    const cam = this.camera;
+    if (!cam || Math.abs(cam.fov - f) < 0.01) return;
+    cam.fov = f;
+    cam.updateProjectionMatrix();
+    this.focal = (window.innerHeight * Math.min(2, window.devicePixelRatio || 1)) / 2 / Math.tan((f * Math.PI) / 360);
+    if (this.wxMat) this.wxMat.uniforms.pxScale.value = this.focal;
+    if (this.spkMat) this.spkMat.uniforms.pxScale.value = this.focal;
+  },
+
+  dispose() {
+    const keep = new Set([R3.tGlow, R3.tFlare, R3.tHalo, R3.tBeam, R3.tGlyph]);
+    if (this.ship && this.shipBody) this.ship.remove(this.shipBody);
+    this.scene.traverse(o => {
+      if (o.geometry && !o.isSprite && !R3.shared.has(o.geometry)) o.geometry.dispose();
+      const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+      for (const m of mats) {
+        if (m.map && !keep.has(m.map)) m.map.dispose();
+        if (m.bumpMap && !keep.has(m.bumpMap) && m.bumpMap !== m.map) m.bumpMap.dispose();
+        m.dispose();
+      }
+    });
+    this.scene = null;
+    this.building = null;
+    this.obelisk = null;
+    this.ruinRing = null;
+    this.hs = null;
+    this.inst = null;
+    this.wxMat = null;
+    this.skyMat = null;
+    this.skyBodies = null;
+    this.auroraMat = null;
+    this.liqMat = null;
+    this.detailTex = null;
+    this.sunLight = null;
+    this.hemi = null;
+    this.clouds = null;
+    this.cloudAlt = null;
+    this.spk = null;
+    this.spkMat = null;
+    this.plasma = null;
+    this.plasmaCone = null;
+    this.plasmaLight = null;
+    this.ring = null;
+    this.skirt = null;
+    this.skyProto = null;
+    this.activeVents = [];
+  },
+
+  // ---- Simulação ----
+  update(dt) {
+    const s = G.surface;
+    s.t += dt;
+    G.warpFx = Math.max(0, G.warpFx - dt);
+    G.flash = Math.max(0, G.flash - dt);
+    G.veil = Math.max(0, G.veil - dt * 1.15);
+    this.pumpTerrain();
+    this.updateFauna(dt);
+    this.updateFliers(dt);
+    this.updateVents(dt);
+    this.updateSkyTraffic(dt);
+
+    s.shake = Math.max(0, s.shake - dt * 5);
+    s.cloudWipe = Math.max(0, s.cloudWipe - dt * 1.7);
+    s.cinemaCur = lerp(s.cinemaCur, s.cinema ? 1 : 0, 1 - Math.exp(-dt * 3));
+    if (s.phase !== 'entry') s.entryHeat = Math.max(0, s.entryHeat - dt * 2.2);
+    if (s.phase !== 'entry' && s.phase !== 'takeoff' && s.pitchOv !== 0) {
+      s.pitchOv = Math.abs(s.pitchOv) < 0.02 ? 0 : s.pitchOv * Math.exp(-dt * 5);
+    }
+
+    if (s.phase === 'entry') { this.updateEntry(dt); this.applySky(); return; }
+    if (s.phase === 'flight') { this.updateFlight(dt); this.applySky(); return; }
+    if (s.phase === 'descent' || s.phase === 'liftoff') { this.updateGear(dt); this.applySky(); return; }
+    if (s.phase === 'takeoff') { this.updateTakeoff(dt); this.applySky(); return; }
+
+    const inp = G.input, d = s.d;
+    const lv = this.level, liq = this.spec.liquid;
+    const stick = inp.stickAngle !== null && inp.stickMag > 0.2;
+    let mx = 0, my = 0;
+    if (stick) {
+      s.a += clamp(angleDiff(s.a, inp.stickAngle), -9 * dt, 9 * dt);
+      const m = clamp((inp.stickMag - 0.2) / 0.6, 0, 1);
+      mx = Math.cos(inp.stickAngle) * m;
+      my = Math.sin(inp.stickAngle) * m;
+    } else {
+      if (inp.left) s.a -= 2.6 * dt;
+      if (inp.right) s.a += 2.6 * dt;
+      const f = (inp.thrust ? 1 : 0) - (inp.brake ? 0.6 : 0);
+      mx = Math.cos(s.a) * f;
+      my = Math.sin(s.a) * f;
+    }
+    const moving = mx !== 0 || my !== 0;
+    const swim = liq && liq.kind === 'water' && this.groundAt(s.x, s.y) < lv - 1.2;
+    const walkMult = G.stats?.walkMult || 1;
+    const speed = (swim ? 2.8 : inp.boost ? 10.4 : 5.7) * (s.jetting ? 1.22 : 1) * walkMult;
+    const kAcc = 1 - Math.exp(-dt * (s.onGround || swim ? 10 : 2.2));
+    s.vx = lerp(s.vx, mx * speed, kAcc);
+    s.vy = lerp(s.vy, my * speed, kAcc);
+
+    if (moving && !this.drag) s.yawOff *= Math.exp(-dt * 1.2);
+    s.camYaw += angleDiff(s.camYaw, s.a + s.yawOff) * (1 - Math.exp(-dt * (stick ? 0.8 : 4)));
+    R3.camYaw = s.camYaw;
+
+    // Pulo + Propulsor EVA Jetpack ao manter Espaço segurado no ar!
+    const jetCap = G.stats?.jetFuelMax || 100;
+    if (inp.laser && !s.jumpHeld && (s.onGround || swim)) {
+      s.vh = swim ? 3.2 : 5.6;
+      s.onGround = false;
+      s.jumpHeld = true;
+    } else if (inp.laser && !s.onGround && !swim && s.jet > 2 && s.vh < 9.5) {
+      s.jetting = true;
+      const thrustAcc = 9.8 * d.g + 12.5;
+      s.vh = Math.min(9.5, s.vh + thrustAcc * dt);
+      s.jet = Math.max(0, s.jet - (34 * 100 / jetCap) * dt);
+      if (Math.random() < 0.7) {
+        const bx = s.x - Math.cos(s.a) * 0.34, by = s.y - Math.sin(s.a) * 0.34;
+        this.spawnSpk(bx, s.h + 0.7, by, (Math.random() - 0.5) * 2, -8 - Math.random() * 4, (Math.random() - 0.5) * 2, 0.25, 1.5, 0.4, 0.88, 1);
+      }
+    } else {
+      s.jetting = false;
+    }
+    if (!inp.laser) {
+      s.jumpHeld = false;
+      s.jetting = false;
+    }
+    if (s.onGround || !inp.laser) {
+      s.jet = Math.min(100, s.jet + (s.onGround ? 52 : 16) * dt);
+    }
+    Sfx.setJetpack(s.jetting);
+
+    const ox = s.x, oy = s.y, oldG = this.groundAt(ox, oy);
+    s.x += s.vx * dt;
+    s.y += s.vy * dt;
+    const step = Math.hypot(s.x - ox, s.y - oy);
+    const ng = this.groundAt(s.x, s.y);
+    if (step > 0 && s.onGround && ng - oldG > step * 1.65 + 0.08) {
+      s.x = ox; s.y = oy;
+      s.vx *= 0.3; s.vy *= 0.3;
+    }
+    for (const c of this.colliders) {
+      const dx = s.x - c.x, dy = s.y - c.y, dd = Math.hypot(dx, dy), min = c.r + 0.35;
+      if (dd < min && dd > 0.001) { s.x = c.x + (dx / dd) * min; s.y = c.y + (dy / dd) * min; }
+    }
+
+    const g = 9.8 * d.g;
+    s.vh -= g * dt;
+    s.h += s.vh * dt;
+    let floor = this.groundAt(s.x, s.y);
+    if (liq && liq.kind === 'water') floor = Math.max(floor, lv - 1.2);
+    if (s.h <= floor) {
+      if (!s.onGround && s.vh < -6.5) Sfx.noise(0.12, 0.12, 500);
+      s.h = floor;
+      s.vh = 0;
+      s.onGround = true;
+      s.jetting = false;
+    } else if (s.h > floor + 0.05) {
+      s.onGround = false;
+    }
+
+    const sp = Math.hypot(s.vx, s.vy);
+    s.walk += sp * dt * 1.9;
+    const sn = Math.sin(s.walk);
+    if (s.onGround && sp > 1 && Math.sign(sn) !== Math.sign(s.stepSin)) Sfx.noise(0.07, swim ? 0.03 : 0.04 + (inp.boost ? 0.03 : 0), swim ? 900 : 420);
+    s.stepSin = sn;
+
+    // Oxigênio (escalado pela melhoria do Traje EVA!) e perigos ambientais
+    const o2Mult = G.stats?.o2Mult || 1;
+    let rate = 100 / (O2_TIME * o2Mult);
+    if (hostileWorld(s.p, d)) rate *= s.p.typeKey === 'toxico' ? 2.1 : s.p.typeKey === 'vulcanico' ? 1.75 : 1.45;
+    if (inp.boost && moving) rate *= 1.35;
+    s.hazard = null;
+    if (liq && liq.kind !== 'water' && s.h < lv + 0.25) {
+      s.hazard = liq.kind === 'lava' ? 'Saia da lava! O traje não aguenta esse calor.' : 'Saia do ácido! Ele está corroendo o traje.';
+      rate += 16;
+      if (!s.warned.has('liq')) { s.warned.add('liq'); UI.toast(s.hazard, 'bad'); G.flash = 0.25; }
+      G.flash = Math.max(G.flash, 0.08);
+    }
+    s.o2 = Math.max(0, s.o2 - rate * dt);
+    if (s.o2 < 25 || s.hazard) Sfx.alarm(dt);
+    if (s.o2 < 25 && !s.warned.has('o2')) { s.warned.add('o2'); UI.toast('Oxigênio abaixo de 25%. Volte para a Andorinha.', 'bad'); }
+    if (s.o2 <= 0) {
+      const sh = G.S.ship;
+      sh.hull = Math.max(1, sh.hull - G.stats.hullMax * 0.1);
+      UI.toast('O oxigênio acabou. O piloto automático buscou você, e a nave levou avarias na pressa.', 'bad');
+      s.x = s.shipX; s.y = s.shipY;
+      this.board();
+      return;
+    }
+
+    // Recuperação de Sonda de Missão OU coleta de amostras
+    const pod = s.missionPod;
+    const nearPod = pod && !pod.done && dist(s.x, s.y, pod.x, pod.y) < 4.5;
+    if (nearPod) {
+      s.collectI = -1;
+      s.collectP = 0;
+      if (inp.scan) {
+        s.podP += dt / 1.8;
+        if (s.podP >= 1) {
+          s.podP = 0;
+          pod.done = true;
+          if (pod.beam) pod.beam.visible = false;
+          if (typeof Missions !== 'undefined') Missions.onProbeRecovered(pod.missionId);
+        }
+      } else {
+        s.podP = Math.max(0, s.podP - dt);
+      }
+      Sfx.setScan(inp.scan, s.podP);
+      this.applySky();
+      return;
+    }
+    s.podP = 0;
+
+    let best = -1, bestD = COLLECT_DIST;
+    s.samples.forEach((m, i) => {
+      if (m.got) return;
+      const dd = dist(s.x, s.y, m.x, m.y);
+      if (dd < bestD) { bestD = dd; best = i; }
+    });
+    if (best !== s.collectI) { s.collectI = best; s.collectP = 0; }
+    const collecting = best >= 0 && inp.scan;
+    if (collecting) {
+      s.collectP += dt / (s.samples[best].kind === 'relic' ? 2.4 : 1.5);
+      if (s.collectP >= 1) {
+        s.collectP = 0;
+        this.collect(s.samples[best], best);
+        s.collectI = -1;
+      }
+    } else {
+      s.collectP = Math.max(0, s.collectP - dt);
+    }
+    Sfx.setScan(collecting, s.collectP);
+    this.applySky();
+  },
+
+  updateVents(dt) {
+    const s = G.surface;
+    if (!this.activeVents.length) return;
+    s.ventTimer -= dt;
+    if (s.ventTimer > 0) return;
+    s.ventTimer = 0.09;
+    const v = this.activeVents[Math.floor(Math.random() * this.activeVents.length)];
+    const k = s.p.typeKey;
+    const col = k === 'gelado' ? [0.7, 0.92, 1] : k === 'toxico' ? [0.75, 0.9, 0.25] : [1, 0.48, 0.14];
+    this.spawnSpk(
+      v.x + (Math.random() - 0.5) * 0.6, v.h, v.y + (Math.random() - 0.5) * 0.6,
+      (Math.random() - 0.5) * 2.2, 7 + Math.random() * 8, (Math.random() - 0.5) * 2.2,
+      0.8 + Math.random() * 0.7, 2.6, col[0], col[1], col[2]
+    );
+  },
+
+  updateFliers(dt) {
+    const s = G.surface;
+    for (const fl of s.fliers) {
+      fl.ang += fl.angV * dt;
+      fl.phase += dt * 3.2;
+      fl.x = fl.cx + Math.cos(fl.ang) * fl.r;
+      fl.y = fl.cy + Math.sin(fl.ang) * fl.r;
+      fl.z = Math.max(this.groundAt(fl.x, fl.y) + 14, fl.alt + Math.sin(fl.phase * 0.5) * 4);
+      fl.heading = fl.ang + (fl.angV > 0 ? Math.PI / 2 : -Math.PI / 2);
+    }
+  },
+
+  updateEntry(dt) {
+    const s = G.surface, e = s.entry;
+    e.u = clamp(s.t / ENTRY_TIME, 0, 1);
+    const u = e.u;
+    const heat = e.atmo ? smooth(clamp((u - 0.05) / 0.25, 0, 1)) * (1 - smooth(clamp((u - 0.55) / 0.3, 0, 1))) : 0;
+    s.entryHeat = heat;
+    s.shipVh = lerp(-290, -14, smooth(clamp(u / 0.85, 0, 1)));
+    s.shipZ += s.shipVh * dt;
+    const hv = lerp(95, 20, smooth(u));
+    s.shipX += Math.cos(s.shipA) * hv * dt;
+    s.shipY += Math.sin(s.shipA) * hv * dt;
+    s.shipSpeed = hv;
+    s.pitchOv = lerp(-0.6, 0, smooth(u));
+    s.pitch = lerp(0.85, 0.3, smooth(u));
+    s.camYaw += angleDiff(s.camYaw, s.shipA) * (1 - Math.exp(-dt * 2.2));
+    R3.camYaw = s.camYaw;
+    s.shake = 1 + heat * 6.5;
+    s.fovK = 0.25 + heat * 0.75;
+    if (heat > 0.03) {
+      const n = Math.ceil(heat * 4);
+      const bx = s.shipX - Math.cos(s.shipA) * 7, by = s.shipY - Math.sin(s.shipA) * 7;
+      for (let i = 0; i < n; i++) {
+        this.spawnSpk(bx + (Math.random() - 0.5) * 3, s.shipZ + 1 + Math.random() * 2, by + (Math.random() - 0.5) * 3,
+          -Math.cos(s.shipA) * (40 + Math.random() * 70), 14 + Math.random() * 30, -Math.sin(s.shipA) * (40 + Math.random() * 70),
+          0.3 + Math.random() * 0.4, 2.4, 1, 0.45 + Math.random() * 0.3, 0.15);
+      }
+    }
+    if (this.cloudAlt && (s.lastZ - this.cloudAlt) * (s.shipZ - this.cloudAlt) < 0) {
+      s.cloudWipe = 1;
+      Sfx.noise(0.8, 0.28, 1100);
+    }
+    s.lastZ = s.shipZ;
+    Sfx.setEngine(0.6 + heat * 0.4, false);
+    Sfx.setWind(e.atmo ? 0.15 + heat * 0.8 : 0.1);
+    if (s.shipZ - this.groundAt(s.shipX, s.shipY) <= ENTRY_END || u >= 1) this.finishEntry();
+  },
+
+  finishEntry() {
+    const s = G.surface;
+    s.phase = 'flight';
+    s.flightT = 0;
+    s.shipVh = -8;
+    s.fovK = 0;
+    s.cinema = 0;
+    Sfx.setWind(0.12);
+    UI.toast(`Controle assumido. Voe livremente e, abaixo de ${LAND_ALT} m, aperte ${UI.isTouch ? 'Pousar' : 'F'} para descer.`, 'info');
+  },
+
+  updateTakeoff(dt) {
+    const s = G.surface;
+    const u = clamp(s.t / TAKEOFF_TIME, 0, 1);
+    s.shipZ = s.toZ0 + EXIT_RISE * u * u * u;
+    s.shipSpeed = lerp(24, 92, u);
+    s.shipX += Math.cos(s.shipA) * s.shipSpeed * dt;
+    s.shipY += Math.sin(s.shipA) * s.shipSpeed * dt;
+    s.pitchOv = lerp(0.12, 0.55, smooth(u));
+    s.pitch = lerp(s.pitch, 0.12, 1 - Math.exp(-dt * 1.5));
+    s.thrust = 1;
+    s.shake = 4.5 * (1 - u) + 0.8;
+    s.fovK = 0.3 + u * 0.45;
+    G.veil = Math.max(G.veil, smooth(clamp((u - 0.7) / 0.3, 0, 1)));
+    s.camYaw += angleDiff(s.camYaw, s.shipA + s.yawOff) * (1 - Math.exp(-dt * 2));
+    R3.camYaw = s.camYaw;
+    Sfx.setEngine(0.75 + u * 0.25, u > 0.55);
+    Sfx.setWind((1 - u) * 0.35);
+    if (this.cloudAlt && (s.lastZ - this.cloudAlt) * (s.shipZ - this.cloudAlt) < 0) {
+      s.cloudWipe = 1;
+      Sfx.noise(0.8, 0.28, 1100);
+    }
+    s.lastZ = s.shipZ;
+    if (u >= 1) this.finishTakeoff();
+  },
+
+  updateFlight(dt) {
+    const s = G.surface, inp = G.input;
+    s.flightT += dt;
+    s.bumpCd = Math.max(0, s.bumpCd - dt);
+    const stick = inp.stickAngle !== null && inp.stickMag > 0.2;
+    const prevA = s.shipA;
+    let thrust;
+    if (stick) {
+      s.shipA += clamp(angleDiff(s.shipA, inp.stickAngle), -1.6 * dt, 1.6 * dt);
+      thrust = clamp((inp.stickMag - 0.2) / 0.6, 0, 1);
+    } else {
+      if (inp.left) s.shipA -= 1.5 * dt;
+      if (inp.right) s.shipA += 1.5 * dt;
+      thrust = inp.thrust ? 1 : 0;
+    }
+    const max = inp.boost ? FLY_BOOST : FLY_SPEED;
+    if (thrust > 0) s.shipSpeed += (max * thrust - s.shipSpeed) * (1 - Math.exp(-dt * 0.9));
+    else s.shipSpeed *= Math.exp(-dt * 0.35);
+    if (inp.brake) s.shipSpeed *= Math.exp(-dt * 2.5);
+    s.thrust = thrust;
+
+    const climb = (inp.laser ? 1 : 0) - (inp.down || inp.scan ? 1 : 0);
+    s.shipVh = lerp(s.shipVh, climb * 24, 1 - Math.exp(-dt * 3));
+    s.shipX += Math.cos(s.shipA) * s.shipSpeed * dt;
+    s.shipY += Math.sin(s.shipA) * s.shipSpeed * dt;
+    s.shipZ += s.shipVh * dt;
+    const floor = Math.max(this.groundAt(s.shipX, s.shipY), this.spec.liquid ? this.level : -Infinity) + 3;
+    if (s.shipZ < floor) {
+      if (floor - s.shipZ > 0.6 && s.shipSpeed > 20 && s.bumpCd <= 0) {
+        s.bumpCd = 0.8;
+        s.shipSpeed *= 0.55;
+        G.flash = 0.15;
+        Sfx.bump();
+      }
+      s.shipZ = floor;
+      s.shipVh = Math.max(0, s.shipVh);
+    }
+
+    const turn = dt > 0 ? angleDiff(prevA, s.shipA) / dt : 0;
+    s.shipBank = lerp(s.shipBank, clamp(-turn * 0.35, -0.6, 0.6), 1 - Math.exp(-dt * 5));
+    if (s.shipSpeed > 5 && !this.drag) s.yawOff *= Math.exp(-dt * 0.8);
+    s.camYaw += angleDiff(s.camYaw, s.shipA + s.yawOff) * (1 - Math.exp(-dt * (stick ? 1.2 : 3)));
+    R3.camYaw = s.camYaw;
+    Sfx.setEngine(0.35 + thrust * 0.65, inp.boost && thrust > 0);
+
+    if (this.shipAgl() > CEILING) this.startTakeoff();
+  },
+
+  updateGear(dt) {
+    const s = G.surface;
+    const g = this.groundAt(s.shipX, s.shipY);
+    s.shipSpeed *= Math.exp(-dt * 4);
+    s.shipX += Math.cos(s.shipA) * s.shipSpeed * dt;
+    s.shipY += Math.sin(s.shipA) * s.shipSpeed * dt;
+    s.shipBank = lerp(s.shipBank, 0, 1 - Math.exp(-dt * 4));
+    s.shipVh = 0;
+    s.thrust = 0;
+    s.pitch = lerp(s.pitch, s.phase === 'descent' ? 0.55 : 0.4, 1 - Math.exp(-dt * 2));
+    s.camYaw += angleDiff(s.camYaw, s.shipA + s.yawOff) * (1 - Math.exp(-dt * 2));
+    R3.camYaw = s.camYaw;
+    Sfx.setEngine(0.6);
+    if (s.phase === 'descent') {
+      s.shipZ -= Math.max(3, (s.shipZ - g) * 1.3) * dt;
+      if (s.shipZ <= g) {
+        s.shipZ = g;
+        this.touchdown();
+      }
+    } else {
+      s.shipZ += (s.t < 0.4 ? 4 : 14) * dt;
+      if (s.shipZ - g > 22) {
+        s.phase = 'flight';
+        s.flightT = 0;
+        this.setTouchLabels('flight');
+      }
+    }
+  },
+
+  collect(m, i) {
+    const S = G.S, s = G.surface, p = s.p;
+    m.got = true;
+    m.group.visible = false;
+    (S.samples[p.id] ||= [])[i] = 1;
+    S.stats.samples = (S.stats.samples || 0) + 1;
+    const rankBonus = 1 + guildRank(S.rep || 0).dataBonus;
+    if (m.kind === 'relic') {
+      const L = RUIN_LORE[s.ruins.lore];
+      const val = Math.round(600 * rankBonus);
+      S.data += val;
+      const entry = {
+        id: `relic:${p.id}`, kind: 'lore', name: L.title, sub: `Ruínas em ${p.name}`, color: '#b48cff',
+        sector: G.world.sectorOf(p.x, p.y), value: val, text: L.text,
+        facts: [['Origem', `Ruínas em ${p.name}`], ['Classe do mundo', p.type.label]],
+      };
+      S.log.unshift({ ...entry, t: S.time });
+      UI.discovery(entry);
+      Sfx.relic();
+    } else {
+      const value = Math.round((45 + s.d.value * 0.22 + (m.kind === 'bio' ? 125 : 0)) * rankBonus);
+      S.data += value;
+      const ore = SURFACE_SAMPLES[p.typeKey].ore;
+      const got = Math.max(0, Math.min(2, G.stats.cargoMax - cargoCount()));
+      if (got > 0) S.cargo[ore] = (S.cargo[ore] || 0) + got;
+      UI.toast(`${m.label}: +${fmtInt(value)} em dados${got > 0 ? ` e ${got} × ${ORES[ore].label}` : ' (porão cheio)'}.`, 'ok');
+      Sfx.discovery();
+    }
+    if (s.samples.every(x => x.got)) UI.toast(`Todas as amostras de ${p.name} foram coletadas.`, 'info');
+    writeSave();
+  },
+
+  updateFauna(dt) {
+    const s = G.surface;
+    for (const f of s.fauna) {
+      const dp = dist(f.x, f.y, s.x, s.y);
+      let tx = f.tx, ty = f.ty, speed = f.speed;
+      if (dp < 9 && s.phase === 'walk') {
+        tx = f.x + (f.x - s.x) * 2;
+        ty = f.y + (f.y - s.y) * 2;
+        speed *= 2.2;
+      } else if (dist(f.x, f.y, f.tx, f.ty) < 1.5) {
+        f.wait -= dt;
+        speed = 0;
+        if (f.wait <= 0) {
+          const a = Math.random() * TAU, r = Math.random() * 32;
+          f.tx = f.hx + Math.cos(a) * r;
+          f.ty = f.hy + Math.sin(a) * r;
+          if (this.groundAt(f.tx, f.ty) < this.level + 0.5) { f.tx = f.hx; f.ty = f.hy; }
+          f.wait = 2 + Math.random() * 5;
+        }
+      }
+      if (speed > 0) {
+        f.a += angleDiff(f.a, Math.atan2(ty - f.y, tx - f.x)) * Math.min(1, dt * 4);
+        const nx = f.x + Math.cos(f.a) * speed * dt, ny = f.y + Math.sin(f.a) * speed * dt;
+        if (this.groundAt(nx, ny) > this.level + 0.3) { f.x = nx; f.y = ny; }
+        f.phase += speed * dt * 4;
+      }
+      f.moving = speed > 0;
+    }
+  },
+
+  prompt(touch) {
+    const s = G.surface;
+    if (!s) return null;
+    if (s.phase === 'entry') return 'Reentrada atmosférica — a Andorinha está no controle';
+    if (s.phase === 'flight') {
+      const agl = this.shipAgl();
+      if (agl > CEILING - 80) return 'Continue subindo para deixar a atmosfera';
+      if (agl <= LAND_ALT) {
+        if (s.shipSpeed > LAND_SPEED) return 'Reduza a velocidade para pousar';
+        const why = this.landSpot(s.shipX, s.shipY);
+        return why ? LAND_WHY[why] : `${touch ? '<kbd>Pousar</kbd>' : '<kbd>F</kbd>'} Pousar aqui`;
+      }
+      if (s.flightT < 12) {
+        return touch
+          ? `Arraste para pilotar · <kbd>Subir</kbd> <kbd>Descer</kbd> · pouse abaixo de ${LAND_ALT} m`
+          : `<kbd>W</kbd> <kbd>A</kbd> <kbd>D</kbd> pilotar · <kbd>Espaço</kbd> sobe · <kbd>Q</kbd> desce · pouse abaixo de ${LAND_ALT} m`;
+      }
+      return null;
+    }
+    if (s.phase !== 'walk') return null;
+    if (s.hazard) return s.hazard;
+    if (s.missionPod && !s.missionPod.done && dist(s.x, s.y, s.missionPod.x, s.missionPod.y) < 4.5) {
+      return s.podP > 0 && G.input.scan
+        ? `Extraindo telemetria da Sonda… ${Math.floor(s.podP * 100)}%`
+        : `${touch ? 'Segure <kbd>Coletar</kbd>' : 'Segure <kbd>E</kbd>'} para resgatar telemetria da Sonda da Guilda`;
+    }
+    const m = s.samples[s.collectI];
+    if (m) {
+      return s.collectP > 0 && G.input.scan
+        ? `Coletando: ${escapeHtml(m.label)}… ${Math.floor(s.collectP * 100)}%`
+        : `${touch ? 'Segure <kbd>Coletar</kbd>' : 'Segure <kbd>E</kbd>'} para coletar: ${escapeHtml(m.label)}`;
+    }
+    if (dist(s.x, s.y, s.shipX, s.shipY) < BOARD_DIST) return `${touch ? '<kbd>Nave</kbd>' : '<kbd>F</kbd>'} Embarcar e voar`;
+    if (s.o2 < 25) return 'Oxigênio baixo: volte para a Andorinha';
+    return null;
+  },
+
+  makeSkyship() {
+    if (this.skyProto) return this.skyProto.clone();
+    const T = THREE, g = new T.Group();
+    const hull = new T.MeshStandardMaterial({ color: 0x5a6a8c, metalness: 0.5, roughness: 0.5 });
+    const darkM = new T.MeshStandardMaterial({ color: 0x232b40, metalness: 0.6, roughness: 0.5 });
+    g.add(new T.Mesh(new T.BoxGeometry(6, 1.4, 1.8), hull));
+    const cont = new T.Mesh(new T.BoxGeometry(2.4, 1, 1.4), new T.MeshStandardMaterial({ color: 0xffb547, roughness: 0.7 }));
+    cont.position.set(-2.4, 0, 0);
+    g.add(cont);
+    const bridge = new T.Mesh(new T.BoxGeometry(1.6, 0.9, 1.2), darkM);
+    bridge.position.set(2.4, 0.9, 0);
+    g.add(bridge);
+    const glow = R3.sprite(0x6fe3ff, 2.4, 0.9);
+    glow.position.set(-3.4, 0, 0);
+    g.add(glow);
+    const nav = R3.sprite(0xff5d4f, 1.1, 0.8);
+    nav.position.set(0, 1.1, 0);
+    g.add(nav);
+    g.visible = false;
+    this.scene.add(g);
+    this.skyProto = g;
+    return g.clone();
+  },
+
+  updateSkyTraffic(dt) {
+    const s = G.surface;
+    s.skyTimer -= dt;
+    if (s.skyTimer <= 0) {
+      s.skyTimer = 22 + Math.random() * 32;
+      const dir = Math.random() * TAU, alt = 160 + Math.random() * 240, sp = 70 + Math.random() * 60;
+      const n = Math.random() < 0.3 ? 2 + Math.floor(Math.random() * 2) : 1;
+      const off = (Math.random() - 0.5) * 700;
+      for (let i = 0; i < n; i++) {
+        const ox = off + i * 30, back = 1700 + i * 80;
+        const m = this.makeSkyship();
+        m.visible = true;
+        s.skyShips.push({
+          x: s.x - Math.cos(dir) * back - Math.sin(dir) * ox,
+          y: s.y - Math.sin(dir) * back + Math.cos(dir) * ox,
+          z: alt + i * 14, dx: Math.cos(dir), dy: Math.sin(dir), speed: sp + i * 4, g: m, ttl: 70,
+        });
+        this.scene.add(m);
+      }
+      if (alt < 300) Sfx.noise(1.5, 0.05, 320);
+    }
+    for (let i = s.skyShips.length - 1; i >= 0; i--) {
+      const k = s.skyShips[i];
+      k.x += k.dx * k.speed * dt;
+      k.y += k.dy * k.speed * dt;
+      k.ttl -= dt;
+      k.g.position.set(k.x, k.z, k.y);
+      k.g.rotation.y = -Math.atan2(k.dy, k.dx);
+      if (k.ttl <= 0 || dist(k.x, k.y, s.x, s.y) > 2600) {
+        this.scene.remove(k.g);
+        s.skyShips.splice(i, 1);
+      }
+    }
+  },
+
+  // ---- Quadro ----
+  render(dt, realTime) {
+    const s = G.surface;
+    if (!s || !this.scene) return;
+    const cam = this.camera;
+    const flying = s.phase === 'flight' || s.phase === 'takeoff' || s.phase === 'entry';
+    this.ship.position.set(s.shipX, s.shipZ, s.shipY);
+    this.ship.rotation.y = -s.shipA;
+    this.shipBody.rotation.x = s.shipBank;
+    this.shipBody.rotation.z = s.pitchOv || clamp(s.shipVh * 0.012, -0.25, 0.25);
+    this.ship.visible = !(flying && this.view === 'first');
+    this.gear.visible = !flying;
+
+    const retro = s.phase === 'entry' && s.entry && !s.entry.atmo;
+    const lift = s.phase === 'descent' || s.phase === 'liftoff' || s.phase === 'takeoff' || retro || (s.phase === 'flight' && s.shipSpeed < 15);
+    this.jet.visible = this.jetGlow.visible = lift;
+    if (lift) {
+      this.jet.scale.set(1.3, 4 + Math.random() * 2.5 + (s.phase === 'takeoff' ? s.t * 2 : 0), 1.3);
+      this.jet.material.color.set(retro ? 0x7ab8ff : 0xffaa50);
+      this.jetGlow.material.color.set(retro ? 0x9ac8ff : 0xffb547);
+      this.jetGlow.material.opacity = 0.6 + Math.random() * 0.3;
+    }
+    const boost = G.input.boost && s.thrust > 0;
+    const showRear = flying && s.thrust > 0;
+    for (const rf of this.rearFlames) {
+      rf.visible = showRear;
+      if (showRear) rf.scale.set((9 + Math.random() * 4) * s.thrust * (boost ? 1.6 : 1), 2.1, 2.1);
+    }
+    if (showRear) R3.flameMat.color.set(boost ? 0x6fe3ff : 0xffaa50);
+
+    const heat = s.entryHeat || 0;
+    const hot = heat > 0.02;
+    this.plasma.visible = this.plasmaCone.visible = hot;
+    if (hot) {
+      this.plasma.material.opacity = heat * (0.55 + Math.random() * 0.3);
+      this.plasma.scale.setScalar(22 + heat * 20 + Math.random() * 4);
+      this.plasmaCone.material.opacity = heat * 0.7;
+      this.plasmaCone.scale.set(8 + heat * 26, 5 + heat * 3, 5 + heat * 3);
+    }
+    this.plasmaLight.intensity = heat * 2;
+
+    if (s.ringT < 1) {
+      s.ringT += dt * 1.1;
+      const rk = clamp(s.ringT, 0, 1);
+      this.ring.visible = true;
+      this.ring.scale.setScalar(lerp(4, 34, rk));
+      this.ring.material.opacity = (1 - rk) * 0.5;
+    } else if (this.ring) this.ring.visible = false;
+
+    // Astronauta + Propulsor EVA Jetpack
+    const walking = s.phase === 'walk';
+    const a = this.astro;
+    a.visible = walking && this.view === 'third';
+    this.shadow.visible = walking;
+    if (walking) {
+      a.position.set(s.x, s.h, s.y);
+      a.rotation.y = -s.a;
+      if (this.evaFlames) {
+        this.evaFlames.visible = !!s.jetting;
+        if (s.jetting) this.evaFlames.scale.set(1, 0.8 + Math.random() * 0.55, 1);
+      }
+      const sp = Math.hypot(s.vx, s.vy);
+      const swing = s.onGround ? Math.sin(s.walk) * Math.min(1, sp / 5) * 0.7 : 0.35;
+      this.legs[0].rotation.z = swing;
+      this.legs[1].rotation.z = s.onGround ? -swing : -0.2;
+      this.arms[0].rotation.z = -swing * 0.8;
+      this.arms[1].rotation.z = s.onGround ? swing * 0.8 : 0.5;
+      const gnd = this.groundAt(s.x, s.y);
+      this.shadow.position.set(s.x, Math.max(gnd, this.spec.liquid?.kind === 'water' ? this.level : -Infinity) + 0.06, s.y);
+      this.shadow.scale.setScalar(clamp(1 - (s.h - gnd) * 0.08, 0.35, 1));
+    }
+
+    // Reposiciona o frustum de sombra da estrela centrado no jogador/nave
+    if (this.sunLight) {
+      const fx = walking ? s.x : s.shipX, fz = walking ? s.y : s.shipY, fh = walking ? s.h : s.shipZ;
+      this.sunLight.target.position.set(fx, fh, fz);
+      this.sunLight.position.set(fx + this.sunDir.x * 110, fh + this.sunDir.y * 110, fz + this.sunDir.z * 110);
+    }
+
+    // Câmera
+    if (!walking && this.view === 'first' && flying) {
+      const lp = s.pitch - 0.06;
+      cam.position.set(s.shipX + Math.cos(s.shipA) * 4, s.shipZ + 2.6, s.shipY + Math.sin(s.shipA) * 4);
+      this.v.set(cam.position.x + Math.cos(s.camYaw) * Math.cos(lp), cam.position.y - Math.sin(lp), cam.position.z + Math.sin(s.camYaw) * Math.cos(lp));
+      cam.lookAt(this.v);
+    } else if (!walking) {
+      const D = 16.8 / G.cam.targetZoom, el = s.pitch;
+      const th = s.shipZ + 2.5;
+      cam.position.set(s.shipX - Math.cos(s.camYaw) * D * Math.cos(el), th + D * Math.sin(el), s.shipY - Math.sin(s.camYaw) * D * Math.cos(el));
+      cam.position.y = Math.max(cam.position.y, this.groundAt(cam.position.x, cam.position.z) + 2);
+      cam.lookAt(s.shipX, th, s.shipY);
+    } else if (this.view === 'first') {
+      const lp = s.pitch - 0.3;
+      cam.position.set(s.x, s.h + 1.65, s.y);
+      this.v.set(s.x + Math.cos(s.camYaw) * Math.cos(lp), s.h + 1.65 - Math.sin(lp), s.y + Math.sin(s.camYaw) * Math.cos(lp));
+      cam.lookAt(this.v);
+    } else {
+      const D = 5.2 / G.cam.targetZoom, el = s.pitch;
+      const tx = s.x, ty = s.y, th = s.h + 1.5;
+      cam.position.set(tx - Math.cos(s.camYaw) * D * Math.cos(el), th + D * Math.sin(el), ty - Math.sin(s.camYaw) * D * Math.cos(el));
+      const floor = this.groundAt(cam.position.x, cam.position.z) + 0.6;
+      if (cam.position.y < floor) cam.position.y = floor;
+      const sdx = cam.position.x - s.shipX, sdy = cam.position.z - s.shipY, sd = Math.hypot(sdx, sdy);
+      if (sd < 8 && cam.position.y < this.groundAt(s.shipX, s.shipY) + 5) {
+        const k = 8 / Math.max(sd, 0.01);
+        cam.position.x = s.shipX + sdx * k;
+        cam.position.z = s.shipY + sdy * k;
+      }
+      cam.lookAt(tx, th, ty);
+    }
+
+    if (s.shake > 0.01) {
+      cam.rotation.x += (Math.random() - 0.5) * s.shake * 0.004;
+      cam.rotation.y += (Math.random() - 0.5) * s.shake * 0.004;
+      cam.rotation.z += (Math.random() - 0.5) * s.shake * 0.002;
+    }
+    this.setFov(lerp(cam.fov, 62 + (s.fovK || 0) * 13, 1 - Math.exp(-dt * 4)));
+    this.updateSparks(dt);
+
+    this.skyDome.position.copy(cam.position);
+    this.skyBodies.position.copy(cam.position);
+    this.skyMat.uniforms.time.value = realTime;
+    if (this.auroraMat) this.auroraMat.uniforms.time.value = realTime;
+    this.wxMat.uniforms.time.value = realTime;
+    this.wxMat.uniforms.center.value.copy(cam.position);
+    if (this.liqMat) this.liqMat.uniforms.time.value = realTime;
+
+    for (const m of s.samples) {
+      if (m.got) continue;
+      m.group.position.set(m.x, this.groundAt(m.x, m.y) + 0.9, m.y);
+      m.core.rotation.y = realTime * 1.4;
+      m.core.position.y = Math.sin(realTime * 2 + m.x) * 0.15;
+    }
+    if (s.missionPod && !s.missionPod.done && s.missionPod.beacon) {
+      s.missionPod.beacon.material.opacity = 0.4 + 0.55 * (0.5 + 0.5 * Math.sin(realTime * 6));
+    }
+    for (const f of s.fauna) {
+      f.g.position.set(f.x, this.groundAt(f.x, f.y) + 1.05 * f.size + (f.moving ? Math.abs(Math.sin(f.phase)) * 0.08 : 0), f.y);
+      f.g.rotation.y = -f.a;
+      f.legs.forEach((leg, i) => { leg.rotation.z = f.moving ? Math.sin(f.phase + (i % 2) * Math.PI) * 0.5 : 0; });
+    }
+    for (const fl of s.fliers) {
+      fl.g.position.set(fl.x, fl.z, fl.y);
+      fl.g.rotation.y = -fl.heading;
+      const flap = Math.sin(fl.phase) * 0.42;
+      fl.wL.rotation.x = flap;
+      fl.wR.rotation.x = -flap;
+    }
+    if (this.obelisk) this.obelisk.material.emissiveIntensity = 0.85 + 0.5 * Math.sin(realTime * 1.6);
+    if (this.ruinRing) {
+      this.ruinRing.rotation.z = realTime * 0.7;
+      this.ruinRing.position.y = this.spec.height(s.ruins.x, s.ruins.y) + 11.5 + Math.sin(realTime * 1.4) * 0.5;
+    }
+
+    R3.renderer.render(this.scene, cam);
+    this.drawOverlay(realTime);
+  },
+
+  // ---- Scanner Topográfico de Superfície no Radar ----
+  drawRadar(x, R, dpr) {
+    const s = G.surface;
+    if (!s) return;
+    const walking = s.phase === 'walk';
+    const fx = walking ? s.x : s.shipX, fy = walking ? s.y : s.shipY;
+    const fa = walking ? s.a : s.shipA;
+    const range = walking ? 190 : 320;
+    const sc = (R - 6 * dpr) / range;
+    const toP = (wx, wy) => [(wx - fx) * sc, (wy - fy) * sc];
+
+    // Amostragem leve da linha d'água/relevo ao redor
+    if (this.spec.liquid) {
+      x.fillStyle = this.spec.liquid.kind === 'lava' ? 'rgba(255,110,40,0.16)' : 'rgba(111,227,255,0.12)';
+      const step = range / 9;
+      for (let gy = -8; gy <= 8; gy++) {
+        for (let gx = -8; gx <= 8; gx++) {
+          if (gx * gx + gy * gy > 68) continue;
+          const wx = fx + gx * step, wy = fy + gy * step;
+          if (this.groundAt(wx, wy) < this.level) {
+            x.fillRect(gx * step * sc - 2 * dpr, gy * step * sc - 2 * dpr, 4 * dpr, 4 * dpr);
+          }
+        }
+      }
+    }
+
+    const dot = (wx, wy, rad, col) => {
+      const [px, py] = toP(wx, wy);
+      const d = Math.hypot(px, py);
+      const clampR = R - 5 * dpr;
+      const kx = d > clampR ? (px / d) * clampR : px;
+      const ky = d > clampR ? (py / d) * clampR : py;
+      x.fillStyle = col;
+      x.beginPath(); x.arc(kx, ky, rad * dpr, 0, TAU); x.fill();
+    };
+
+    for (const f of s.fauna) dot(f.x, f.y, 1.6, 'rgba(123,227,160,0.55)');
+    for (const m of s.samples) if (!m.got) dot(m.x, m.y, 2.8, m.kind === 'relic' ? '#b48cff' : m.kind === 'bio' ? '#7be3a0' : '#6fe3ff');
+    if (s.ruins) dot(s.ruins.x, s.ruins.y, 3.6, '#b48cff');
+    if (s.missionPod && !s.missionPod.done) dot(s.missionPod.x, s.missionPod.y, 3.8, '#7be3a0');
+    if (walking) dot(s.shipX, s.shipY, 3.6, '#ffb547');
+
+    x.save();
+    x.rotate(fa);
+    x.fillStyle = '#ffb547';
+    x.beginPath();
+    x.moveTo(5.5 * dpr, 0); x.lineTo(-4 * dpr, -3.5 * dpr); x.lineTo(-2 * dpr, 0); x.lineTo(-4 * dpr, 3.5 * dpr);
+    x.closePath();
+    x.fill();
+    x.restore();
+  },
+
+  drawOverlay(time) {
+    const x = R3.octx, W = R3.W, H = R3.H, dpr = R3.dpr, s = G.surface, cam = this.camera;
+    x.setTransform(1, 0, 0, 1, 0, 0);
+    x.clearRect(0, 0, W, H);
+    const proj = (wx, wh, wy) => {
+      this.v2.set(wx, wh, wy).project(cam);
+      return { sx: (this.v2.x + 1) / 2 * W, sy: (1 - this.v2.y) / 2 * H, behind: this.v2.z > 1 };
+    };
+    const walking = s.phase === 'walk';
+    if (walking || s.phase === 'flight') {
+      const fx = walking ? s.x : s.shipX, fy = walking ? s.y : s.shipY;
+      x.textAlign = 'center';
+      x.textBaseline = 'top';
+      x.font = `500 ${11 * dpr}px "IBM Plex Mono", ui-monospace, monospace`;
+      const pad = 40 * dpr;
+      const marker = (wx, wh, wy, label, color, edge) => {
+        const p = proj(wx, wh, wy);
+        const inside = !p.behind && p.sx > pad && p.sx < W - pad && p.sy > pad && p.sy < H - pad;
+        if (inside) {
+          const r = 6 * dpr;
+          x.strokeStyle = color;
+          x.lineWidth = 1.6 * dpr;
+          x.beginPath();
+          x.moveTo(p.sx, p.sy - r); x.lineTo(p.sx + r, p.sy); x.lineTo(p.sx, p.sy + r); x.lineTo(p.sx - r, p.sy);
+          x.closePath();
+          x.stroke();
+          x.fillStyle = color;
+          x.fillText(label, p.sx, p.sy + r + 5 * dpr);
+          return p;
+        }
+        if (!edge) return null;
+        let dx = p.sx - W / 2, dy = p.sy - H / 2;
+        if (p.behind) { dx = -dx; dy = -dy; }
+        const ang = Math.atan2(dy, dx);
+        const k = Math.min((W / 2 - pad) / Math.abs(Math.cos(ang) || 1e-6), (H / 2 - pad) / Math.abs(Math.sin(ang) || 1e-6));
+        x.save();
+        x.translate(W / 2 + Math.cos(ang) * k, H / 2 + Math.sin(ang) * k);
+        x.rotate(ang);
+        x.fillStyle = color;
+        x.beginPath();
+        x.moveTo(11 * dpr, 0); x.lineTo(-5 * dpr, -7 * dpr); x.lineTo(-2 * dpr, 0); x.lineTo(-5 * dpr, 7 * dpr);
+        x.closePath();
+        x.fill();
+        x.restore();
+        return null;
+      };
+      const tags = { geo: 'AMOSTRA', bio: 'AMOSTRA BIO', relic: 'RELÍQUIA' };
+      const cols = { geo: 'rgba(111,227,255,0.95)', bio: 'rgba(123,227,160,0.95)', relic: 'rgba(180,140,255,0.95)' };
+      s.samples.forEach((m, i) => {
+        if (m.got) return;
+        const d = dist(fx, fy, m.x, m.y);
+        const p = marker(m.x, this.groundAt(m.x, m.y) + 2.2, m.y, `${d < 30 ? m.label.toUpperCase() : tags[m.kind]} · ${fmtInt(d)} M`, cols[m.kind], true);
+        if (p && walking && i === s.collectI && s.collectP > 0) {
+          x.strokeStyle = cols[m.kind];
+          x.lineWidth = 3 * dpr;
+          x.beginPath();
+          x.arc(p.sx, p.sy, 14 * dpr, -Math.PI / 2, -Math.PI / 2 + TAU * s.collectP);
+          x.stroke();
+        }
+      });
+
+      if (s.missionPod && !s.missionPod.done) {
+        const dp = dist(fx, fy, s.missionPod.x, s.missionPod.y);
+        const pm = marker(s.missionPod.x, this.groundAt(s.missionPod.x, s.missionPod.y) + 3.8, s.missionPod.y, `★ SONDA DA GUILDA · ${fmtInt(dp)} M`, 'rgba(123,227,160,0.98)', true);
+        if (pm && walking && s.podP > 0) {
+          x.strokeStyle = 'rgba(123,227,160,0.98)';
+          x.lineWidth = 3 * dpr;
+          x.beginPath();
+          x.arc(pm.sx, pm.sy, 15 * dpr, -Math.PI / 2, -Math.PI / 2 + TAU * s.podP);
+          x.stroke();
+        }
+      }
+
+      if (s.ruins) marker(s.ruins.x, this.groundAt(s.ruins.x, s.ruins.y) + 22, s.ruins.y, `RUÍNAS · ${fmtInt(dist(fx, fy, s.ruins.x, s.ruins.y))} M`, 'rgba(180,140,255,0.75)', !walking);
+      const ds = dist(s.x, s.y, s.shipX, s.shipY);
+      if (walking && ds > 12) marker(s.shipX, this.groundAt(s.shipX, s.shipY) + 5, s.shipY, `ANDORINHA · ${fmtInt(ds)} M`, 'rgba(255,181,71,0.95)', true);
+    }
+
+    if (G.warpFx > 0) {
+      x.fillStyle = `rgba(200,230,255,${Math.min(0.85, G.warpFx * 0.7)})`;
+      x.fillRect(0, 0, W, H);
+    }
+    if (G.flash > 0) {
+      x.fillStyle = `rgba(255,60,40,${G.flash * 0.5})`;
+      x.fillRect(0, 0, W, H);
+    }
+    if (s.entryHeat > 0.02) {
+      const a = s.entryHeat * (0.38 + Math.random() * 0.16);
+      const gr = x.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.25, W / 2, H / 2, Math.max(W, H) * 0.72);
+      gr.addColorStop(0, 'rgba(255,120,40,0)');
+      gr.addColorStop(1, `rgba(255,110,35,${a})`);
+      x.fillStyle = gr;
+      x.fillRect(0, 0, W, H);
+    }
+    if (s.cloudWipe > 0.01) {
+      const gr = x.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.08, W / 2, H / 2, Math.max(W, H) * 0.75);
+      gr.addColorStop(0, `rgba(235,242,252,${s.cloudWipe * 0.85})`);
+      gr.addColorStop(1, 'rgba(235,242,252,0)');
+      x.fillStyle = gr;
+      x.fillRect(0, 0, W, H);
+    }
+    const cin = s.cinemaCur || 0;
+    if (cin > 0.01) {
+      const bh = H * 0.075 * cin;
+      x.fillStyle = `rgba(2,3,8,${Math.min(1, cin * 1.4)})`;
+      x.fillRect(0, 0, W, bh);
+      x.fillRect(0, H - bh, W, bh);
+    }
+    if (s.o2 < 25 && s.phase === 'walk') {
+      const a = (1 - s.o2 / 25) * 0.4 * (0.6 + 0.4 * Math.sin(time * 4));
+      const gr = x.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.3, W / 2, H / 2, Math.max(W, H) * 0.75);
+      gr.addColorStop(0, 'rgba(255,60,40,0)');
+      gr.addColorStop(1, `rgba(255,60,40,${a})`);
+      x.fillStyle = gr;
+      x.fillRect(0, 0, W, H);
+    }
+    if (G.veil > 0) {
+      x.fillStyle = `rgba(${G.veilRgb},${Math.min(1, G.veil)})`;
+      x.fillRect(0, 0, W, H);
+    }
+  },
+};
+
+function hostileWorld(p, d) {
+  return p.typeKey === 'toxico' || p.typeKey === 'vulcanico' || d.temp > 150 || d.temp < -150;
+}

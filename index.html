@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Deriva Estelar</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="description" content="Jogo de exploração espacial em 3D: catalogue mundos, minere asteroides e siga o sinal do Farol.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Oxanium:wght@500;700;800&family=Barlow+Semi+Condensed:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<canvas id="game" aria-label="Espaço profundo"></canvas>
+<canvas id="overlay" aria-hidden="true"></canvas>
+
+<!-- HUD -->
+<div id="hud" hidden>
+  <div class="cluster vitals">
+    <div class="gauge" data-g="shield"><span class="g-lbl">Escudo</span><span class="g-bar"><i></i></span><span class="g-val">50</span></div>
+    <div class="gauge" data-g="hull"><span class="g-lbl">Casco</span><span class="g-bar"><i></i></span><span class="g-val">100</span></div>
+    <div class="gauge" data-g="fuel"><span class="g-lbl">Deutério</span><span class="g-bar"><i></i></span><span class="g-val">100</span></div>
+    <div class="gauge" data-g="energy"><span class="g-lbl">Energia</span><span class="g-bar"><i></i></span><span class="g-val">100</span></div>
+    <div class="gauge" data-g="heat"><span class="g-lbl">Calor</span><span class="g-bar"><i></i></span><span class="g-val">0</span></div>
+  </div>
+
+  <div id="surf" class="cluster" hidden>
+    <div class="gauge" data-g="o2"><span class="g-lbl">Oxigênio</span><span class="g-bar"><i></i></span><span class="g-val">100</span></div>
+    <div class="gauge" data-g="jet"><span class="g-lbl">Jetpack</span><span class="g-bar"><i></i></span><span class="g-val">100</span></div>
+    <dl class="surf-env">
+      <div><dt>Gravidade</dt><dd id="sf-g"></dd></div>
+      <div><dt>Temperatura</dt><dd id="sf-t"></dd></div>
+      <div><dt>Amostras</dt><dd id="sf-s"></dd></div>
+    </dl>
+  </div>
+
+  <div class="cluster ledger">
+    <div class="readouts">
+      <div class="readout"><span>Créditos</span><b id="r-credits">0</b></div>
+      <div class="readout"><span>Dados</span><b id="r-data">0</b></div>
+      <div class="readout"><span>Porão</span><b id="r-cargo">0/20</b></div>
+    </div>
+    <div class="hud-btns">
+      <button id="b-map" class="hb" title="Carta estelar (M)">Mapa</button>
+      <button id="b-missions" class="hb" title="Contratos e Missões (K)">Missões</button>
+      <button id="b-journal" class="hb" title="Diário de bordo (J)">Diário</button>
+      <button id="b-cam" class="hb" title="Alternar câmera (C)">Vista</button>
+      <button id="b-zoom-out" class="hb sq" title="Afastar (−)" aria-label="Afastar">−</button>
+      <button id="b-zoom-in" class="hb sq" title="Aproximar (+)" aria-label="Aproximar">+</button>
+      <button id="b-pause" class="hb sq" title="Pausa (Esc)" aria-label="Pausa">II</button>
+    </div>
+  </div>
+
+  <div id="mission-hud" hidden></div>
+
+  <div id="objective" data-state="frag" title="Clique ou aperte T para alternar objetivo rastreado">
+    <span class="obj-dial"><span id="obj-arrow" class="obj-arrow"></span></span>
+    <div class="obj-txt"><small id="obj-kicker">Sinal do Farol</small><b id="obj-text">Monólito I</b></div>
+    <span id="obj-dist" class="obj-dist"></span>
+  </div>
+
+  <div id="toasts" aria-live="polite"></div>
+
+  <div id="target" hidden>
+    <small id="t-kind"></small>
+    <b id="t-name"></b>
+    <span id="t-status"></span>
+    <div class="t-prog"><i id="t-prog"></i></div>
+  </div>
+
+  <div id="prompt" hidden></div>
+
+  <div id="nav">
+    <span id="r-sector">Setor 0 · 0</span>
+    <span id="r-speed">0 km/s</span>
+  </div>
+
+  <div id="radar-wrap">
+    <canvas id="radar" width="300" height="300"></canvas>
+    <span class="radar-lbl" id="radar-range">0,6 UA</span>
+  </div>
+
+  <aside id="discovery" hidden></aside>
+</div>
+
+<!-- Controles por toque -->
+<div id="touch" hidden>
+  <div id="stick-zone"><div id="stick-base"><div id="stick-knob"></div></div><span class="stick-hint">Arraste para pilotar</span></div>
+  <div id="touch-btns">
+    <button data-k="scan" class="tb scan">Scan</button>
+    <button data-k="laser" class="tb laser">Laser</button>
+    <button data-k="brake" class="tb">Freio</button>
+    <button data-k="boost" class="tb">Turbo</button>
+    <button data-k="act" class="tb act">Ação</button>
+  </div>
+</div>
+
+<!-- Título -->
+<section id="title" class="screen">
+  <div class="title-inner">
+    <p class="kicker">Expedição Colibri · Nave de reconhecimento Andorinha</p>
+    <h1 class="logo"><span>Deriva</span><span>Estelar</span></h1>
+    <p class="lede">A frota está há trezentos anos à deriva. Um sinal antigo pulsa do fundo da galáxia. Você pilota a última nave de reconhecimento que resta. Encontre o Farol.</p>
+    <div class="title-actions">
+      <button id="btn-continue" class="btn primary big" hidden><span>Continuar expedição</span><small></small></button>
+      <button id="btn-new" class="btn primary big"><span>Nova expedição</span><small>Um universo novo a cada partida</small></button>
+      <button id="btn-controls" class="btn">Como pilotar</button>
+    </div>
+    <ul class="title-facts">
+      <li><b>∞</b> setores gerados</li>
+      <li><b>9</b> classes de planetas 3D</li>
+      <li><b>3</b> andares de megaestação</li>
+      <li><b>6</b> tipos de missões</li>
+      <li><b>1</b> Farol</li>
+    </ul>
+    <p class="title-foot">Use fones de ouvido. O progresso fica salvo neste navegador.</p>
+  </div>
+</section>
+
+<!-- Posto avançado -->
+<section id="station" class="modal" hidden>
+  <div class="panel wide">
+    <header class="panel-head">
+      <div><small class="kicker">Atracado · Guilda das Estações</small><h2 id="st-name">Posto</h2></div>
+      <div class="head-right"><span class="rep-badge" id="st-rep"></span><span class="credits" id="st-credits">0 cr</span><button class="btn" data-close>Desatracar</button></div>
+    </header>
+    <p class="st-greet" id="st-greet"></p>
+    <nav class="tabs">
+      <button data-tab="market" class="on">Mercado</button>
+      <button data-tab="missions">Missões</button>
+      <button data-tab="shop">Oficina</button>
+      <button data-tab="bar">Cantina</button>
+    </nav>
+    <div class="panel-body" id="st-body"></div>
+  </div>
+</section>
+
+<!-- Diário -->
+<section id="journal" class="modal" hidden>
+  <div class="panel wide tall">
+    <header class="panel-head">
+      <div><small class="kicker">Diário de bordo</small><h2>Catálogo de descobertas</h2></div>
+      <button class="btn" data-close>Fechar</button>
+    </header>
+    <div class="j-stats" id="j-stats"></div>
+    <nav class="tabs" id="j-tabs">
+      <button data-f="all" class="on">Tudo</button>
+      <button data-f="missions">Missões</button>
+      <button data-f="planet">Planetas</button>
+      <button data-f="star">Estrelas</button>
+      <button data-f="anomaly">Anomalias</button>
+      <button data-f="lore">Registros</button>
+    </nav>
+    <div class="j-split"><ul id="j-list"></ul><article id="j-detail"></article></div>
+  </div>
+</section>
+
+<!-- Carta estelar -->
+<section id="map" class="modal" hidden>
+  <div class="panel full">
+    <header class="panel-head">
+      <div><small class="kicker">Carta estelar</small><h2>Setores explorados</h2></div>
+      <div class="head-right">
+        <button class="btn sq" id="map-zout" aria-label="Afastar">−</button>
+        <button class="btn sq" id="map-zin" aria-label="Aproximar">+</button>
+        <button class="btn" id="map-center">Centralizar</button>
+        <button class="btn" data-close>Fechar</button>
+      </div>
+    </header>
+    <div class="map-wrap"><canvas id="map-canvas"></canvas></div>
+    <footer class="map-foot">
+      <span id="map-info"></span>
+      <ul class="legend">
+        <li><i class="lg star"></i>Estrela</li>
+        <li><i class="lg station"></i>Posto</li>
+        <li><i class="lg worm"></i>Buraco de minhoca</li>
+        <li><i class="lg mono"></i>Monólito</li>
+        <li><i class="lg mission"></i>Missão</li>
+        <li><i class="lg home"></i>Estação Colibri</li>
+      </ul>
+    </footer>
+  </div>
+</section>
+
+<!-- Pausa -->
+<section id="pause" class="modal" hidden>
+  <div class="panel narrow">
+    <header class="panel-head"><div><small class="kicker">Sistemas em espera</small><h2>Pausa</h2></div></header>
+    <div class="pause-actions">
+      <button class="btn primary" data-p="resume">Continuar</button>
+      <button class="btn" data-p="save">Salvar agora</button>
+      <button class="btn" data-p="sound" id="p-sound">Som: ligado</button>
+      <button class="btn" data-p="title">Voltar ao título</button>
+    </div>
+    <div id="p-controls"></div>
+    <p class="muted mono" id="p-seed"></p>
+  </div>
+</section>
+
+<!-- Diálogo genérico -->
+<section id="dialog" class="modal" hidden>
+  <div class="panel narrow">
+    <header class="panel-head"><div><small class="kicker" id="dlg-kicker"></small><h2 id="dlg-title"></h2></div></header>
+    <div class="dlg-body" id="dlg-body"></div>
+    <div class="dlg-actions" id="dlg-actions"></div>
+  </div>
+</section>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="js/utils.js"></script>
+<script src="js/data.js"></script>
+<script src="js/audio.js"></script>
+<script src="js/world.js"></script>
+<script src="js/missions.js"></script>
+<script src="js/textures.js"></script>
+<script src="js/render3d.js"></script>
+<script src="js/surface.js"></script>
+<script src="js/deck.js"></script>
+<script src="js/game.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/main.js"></script>
+</body>
+</html>
