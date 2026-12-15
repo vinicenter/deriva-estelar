@@ -1,0 +1,17 @@
+// Teste no PC sem conta Cloudflare: igual ao ../wrangler.jsonc, sem o Workers AI (que só roda na nuvem).
+// Uso: cd worker && npm run dev
+{
+  "name": "deriva-estelar",
+  "main": "src/index.js",
+  "compatibility_date": "2025-09-01",
+  "assets": { "directory": "..", "binding": "ASSETS" },
+  "durable_objects": {
+    "bindings": [
+      { "name": "ROOM", "class_name": "Room" },
+      { "name": "UNIVERSE", "class_name": "Universe" },
+      { "name": "PLAYER", "class_name": "Player" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room", "Universe", "Player"] }],
+  "vars": { "MIND_MODEL": "@cf/meta/llama-3.1-8b-instruct" }
+}

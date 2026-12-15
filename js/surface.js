@@ -95,11 +95,13 @@ void main() {
 }`;
 
 const LIQUID_VERT = `
-uniform float time; uniform float kind;
-varying vec3 vW; varying vec2 vUv;
+uniform float time; uniform float kind; uniform vec2 uQc; uniform float uRc;
+varying vec3 vW; varying vec2 vUv; varying vec2 vFl;
 void main() {
   vUv = uv;
   vec4 wp = modelMatrix * vec4(position, 1.0);
+  vFl = wp.xz;
+  { vec2 r2 = wp.xz - uQc; wp.y -= dot(r2, r2) / (2.0 * uRc); }
   if (kind < 0.5) {
     float w1 = sin(wp.x * 0.08 + time * 1.6) * cos(wp.z * 0.07 - time * 1.2) * 0.28;
     float w2 = sin((wp.x + wp.z) * 0.19 - time * 2.3) * 0.11;
@@ -114,7 +116,9 @@ void main() {
 const LIQUID_FRAG = `
 uniform float time; uniform float kind; uniform vec3 baseCol; uniform vec3 deepCol;
 uniform vec3 sunDir; uniform vec3 sunCol; uniform vec3 fogColor; uniform float fogNear; uniform float fogFar;
-varying vec3 vW;
+uniform vec2 liqC; uniform float liqHalf; uniform vec3 skyCol;
+uniform sampler2D uDepth; uniform vec2 uDepthC; uniform float uDepthSize;
+varying vec3 vW; varying vec2 vFl;
 float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float noise2(vec2 p) {
   vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
@@ -127,20 +131,36 @@ void main() {
   float alpha = 0.88;
 
   if (kind < 0.5) {
-    // Oceano: normais de ondas analíticas, reflexo Fresnel do céu e brilho solar especular
+    // Oceano: ondas que somem com a distância (sem serrilhado visto do alto), corpo escuro,
+    // reflexo do céu por Fresnel (Schlick, água) e brilho do sol. Mesma física da água dos anéis.
+    float px = max(length(fwidth(vFl)), 1e-3);
+    float wk = 1.0 - smoothstep(0.6, 3.0, px);
     vec2 p = vW.xz * 0.22;
     float nx = sin(p.x * 1.7 + time * 2.1) * 0.08 + cos(p.y * 2.3 - time * 1.7) * 0.06 + (noise2(p * 1.8 + time * 0.4) - 0.5) * 0.08;
     float nz = cos(p.y * 1.9 + time * 1.8) * 0.08 + sin(p.x * 2.1 + time * 1.4) * 0.06 + (noise2(p * 1.8 - time * 0.35) - 0.5) * 0.08;
-    vec3 N = normalize(vec3(nx, 1.0, nz));
-    float fres = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+    vec2 q = vW.xz * 0.012;
+    float sx = (noise2(q + time * 0.02) - 0.5) * 0.06, sz = (noise2(q.yx - time * 0.017 + 7.0) - 0.5) * 0.06;
+    vec3 N = normalize(vec3(nx * wk + sx, 1.0, nz * wk + sz));
+    float fres = 0.02 + 0.98 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
     float diff = max(dot(N, sunDir), 0.0);
     vec3 H = normalize(sunDir + V);
-    float spec = pow(max(dot(N, H), 0.0), 90.0) * 1.35 + pow(max(dot(N, H), 0.0), 18.0) * 0.18;
-    float caustic = noise2(vW.xz * 0.14 + vec2(time * 0.25, -time * 0.18));
-    col = mix(deepCol, baseCol, clamp(0.35 + diff * 0.45 + caustic * 0.25, 0.0, 1.0));
-    col = mix(col, fogColor * 1.15 + sunCol * 0.15, clamp(fres * 0.72, 0.0, 0.82));
-    col += sunCol * spec;
-    alpha = 0.86;
+    float rough = mix(0.35, 0.08, wk);
+    float spec = pow(max(dot(N, H), 0.0), 2.0 / (rough * rough)) * (1.0 / (rough * rough * 3.14159)) * 0.25;
+    col = deepCol * (0.15 + 0.6 * diff) * sunCol;
+    // profundidade sob a água (do terreno de perto): raso fica claro e transparente, e quebra espuma na beira
+    vec2 duv = (vFl - uDepthC) / uDepthSize + 0.5;
+    float depth = 8.0;
+    if (duv.x > 0.0 && duv.x < 1.0 && duv.y > 0.0 && duv.y < 1.0) depth = texture2D(uDepth, duv).r * 8.0;
+    float shallow = 1.0 - smoothstep(0.0, 4.0, depth);
+    col = mix(col, deepCol * 2.2 * sunCol + vec3(0.0, 0.03, 0.025) * sunCol, shallow * 0.55);
+    col = mix(col, skyCol, fres);
+    col += sunCol * spec * fres * 4.0;
+    float fn = noise2(vW.xz * 0.35 + time * 0.3) * 0.6 + noise2(vW.xz * 1.3 - time * 0.5) * 0.4;
+    float band = 1.0 - smoothstep(0.0, 1.1, depth);
+    float surf = band * smoothstep(0.35, 0.8, fn + 0.35 * sin(depth * 7.0 - time * 2.4));
+    surf += (1.0 - smoothstep(0.0, 0.25, depth)) * 0.6;
+    col = mix(col, vec3(0.9, 0.92, 0.95) * (sunCol * 0.32 + skyCol * 1.1), clamp(surf, 0.0, 0.9));
+    alpha = max(mix(0.5, 0.94, smoothstep(0.0, 2.5, depth)), clamp(surf, 0.0, 0.9));
   } else if (kind < 1.5) {
     // Lava incandescente com crosta escura e veios convectivos
     vec2 p = vW.xz * 0.055 + vec2(time * 0.03, time * 0.018);
@@ -162,6 +182,7 @@ void main() {
 
   float fogF = smoothstep(fogNear, fogFar, distCam);
   col = mix(col, fogColor, fogF);
+  alpha *= 1.0 - smoothstep(0.72, 0.97, max(abs(vFl.x - liqC.x), abs(vFl.y - liqC.y)) / liqHalf + (noise2(vFl / 45.0) - 0.5) * 0.12);
   gl_FragColor = vec4(col, alpha);
 }`;
 
@@ -225,10 +246,13 @@ function terrainSpec(p) {
     case 'desertico':
       height = (x, y) => {
         const b = fb(x, y, 0.0023, 4);
-        const dunes = (1 - Math.abs(Math.sin(x * 0.075 + y * 0.025 + b * 9.5))) * 7.5;
+        // crista levemente arredondada: a quina perfeita virava escada na malha de 7,8 m
+        const sn = Math.sin(x * 0.075 + y * 0.025 + b * 9.5);
+        const dunes = (1 - Math.sqrt(sn * sn + 0.05)) / (1 - Math.sqrt(0.05)) * 7.5;
         // Mesetas tabulares esculpidas pelo vento
         const mesaRaw = fb(x + 400, y - 300, 0.004, 3);
-        const mesa = smooth(clamp((mesaRaw - 0.62) / 0.08, 0, 1)) * 28;
+        // encosta da meseta larga o bastante para a malha de 7,8 m (estreita, o contorno virava escada)
+        const mesa = smooth(clamp((mesaRaw - 0.6) / 0.15, 0, 1)) * 28;
         return (b - 0.5) * 75 + dunes + mesa + fine(x, y) * 0.5;
       };
       break;
@@ -259,6 +283,101 @@ function terrainSpec(p) {
   return { N, height, liquid };
 }
 
+// Detalhe do chão visto do alto (anéis de terreno): cor natural, variação em várias escalas, rocha nas
+// encostas, relevo fino por derivadas e água que reflete o céu. Tudo no pixel, sem custo de geometria.
+const GROUND_DETAIL_GLSL = GLSL_NOISE + `
+uniform vec3 uSky; uniform vec3 uRock; uniform vec3 uDeep; uniform float uWater;
+uniform vec3 uTintA; uniform vec3 uTintB; uniform vec3 uCity; uniform float uDune; uniform float uDuneK;
+varying float vWet; varying vec3 vUpV; varying float vHgt;
+float gN(vec2 p) { return vnoise(vec3(mod(p, 256.0), 0.5)); }
+float gWet = 0.0;
+// vWet traz a altura acima do nível do líquido; a linha d'água é decidida por pixel, com ruído na borda
+float calcWet() {
+  float px = max(length(fwidth(vFlat)), 1e-3);
+  float e = (gN(vFlat / 140.0) - 0.5) * 6.0 + (gN(vFlat / 31.0 + 9.0) - 0.5) * 2.0 * (1.0 - smoothstep(4.0, 12.0, px));
+  float w = clamp(px * 0.02, 0.4, 3.0);
+  gWet = 1.0 - smoothstep(-w, w, vWet + e);
+  return gWet;
+}
+void groundDetail(inout vec3 n, inout vec3 alb) {
+  float px = max(length(fwidth(vFlat)), 1e-3);
+  float lum = dot(alb, vec3(0.2126, 0.7152, 0.0722));
+  // terra de verdade reflete pouco (albedo ~0,1 a 0,25): mais escura, saturação contida
+  alb = mix(vec3(lum), alb, 1.2) * 0.62;
+  float v = 0.0, a = 0.5, f = 1.0 / 900.0;
+  for (int i = 0; i < 6; i++) {
+    float fade = 1.0 - smoothstep(0.15, 0.5, f * px);
+    v += (gN(vFlat * f + float(i) * 17.0) - 0.5) * a * fade;
+    f *= 2.7; a *= 0.62;
+  }
+  alb *= 1.0 + v * 1.1;
+  // manchas de bioma: mata/solo escuro (A) e campo seco ou salina (B), em escalas de km a centenas de metros
+  float dry = 1.0 - gWet;
+  float mA = smoothstep(0.42, 0.62, gN(vFlat / 5200.0 + 3.0) * 0.7 + gN(vFlat / 900.0 + 11.0) * 0.3);
+  float mB = smoothstep(0.5, 0.7, gN(vFlat / 7400.0 - 6.0) * 0.65 + gN(vFlat / 1300.0 + 2.0) * 0.35);
+  alb = mix(alb, alb * uTintA, mA * 0.85 * dry);
+  alb = mix(alb, uTintB * (0.85 + v), mB * 0.6 * dry * (1.0 - mA * 0.7));
+  // chão da cidade: piso de concreto com ruas entre os lotes (72 m) e avenidas largas (360 m)
+  if (uCity.z > 0.0) {
+    vec2 cp = vFlat - uCity.xy;
+    float cr = length(cp);
+    float cityK = (1.0 - smoothstep(uCity.z * 0.92, uCity.z * 1.04, cr)) * smoothstep(150.0, 200.0, cr) * dry;
+    if (cityK > 0.0) {
+      vec2 st = abs(fract((cp + 36.0) / 72.0) - 0.5) * 72.0;
+      vec2 av = abs(fract(cp / 360.0 + 0.5) - 0.5) * 360.0;
+      float aw = max(px * 0.7, 0.5);
+      float street = 1.0 - smoothstep(5.0, 5.0 + aw, min(st.x, st.y));
+      float avenue = 1.0 - smoothstep(13.0, 13.0 + aw, min(av.x, av.y));
+      float lane = (1.0 - smoothstep(0.25, 0.25 + aw, abs(min(av.x, av.y) - 0.0))) * avenue;
+      vec3 conc = vec3(0.085, 0.083, 0.08) * (0.9 + v);
+      vec3 asph = vec3(0.035, 0.037, 0.04);
+      vec3 urb = mix(conc, asph, max(street, avenue));
+      urb = mix(urb, vec3(0.45, 0.4, 0.25), lane * 0.6);
+      alb = mix(alb, urb, cityK);
+    }
+  }
+  float up = dot(n, normalize(vUpV));
+  float rockK = smoothstep(0.88, 0.7, up) * (1.0 - gWet);
+  // penhasco: camadas de sedimento pela altura, onduladas, com frestas escuras
+  float strata = 0.78 + 0.28 * sin(vHgt * 1.35 + gN(vFlat / 35.0) * 5.0) - 0.22 * smoothstep(0.82, 0.97, gN(vec2(vHgt * 2.1, (vFlat.x + vFlat.y) / 9.0)));
+  alb = mix(alb, uRock * (0.85 + v) * strata, rockK);
+  // raso fica mais claro (fundo de areia aparecendo), fundo fica escuro
+  alb = mix(alb, mix(uDeep, uDeep * 2.2 + vec3(0.0, 0.012, 0.01), smoothstep(-10.0, 0.0, vWet)), gWet * 0.92);
+  // relevo fino por derivada de pixel: só onde a onda tem vários pixels (senão vira quadriculado 2x2)
+  float hb = 0.0; a = 1.0; f = 1.0 / 60.0;
+  for (int i = 0; i < 3; i++) {
+    float fade = 1.0 - smoothstep(0.04, 0.14, f * px);
+    hb += gN(vFlat * f + 40.0 + float(i) * 7.0) * a / f * fade * 0.06;
+    f *= 2.6; a *= 0.5;
+  }
+  // dunas na malha distante (a malha grossa não desenha a onda de 80 m: o relevo vem só da luz)
+  if (uDune * uDuneK > 0.0) {
+    float ph = vFlat.x * 0.075 + vFlat.y * 0.025 + gN(vFlat * 0.0023) * 9.5;
+    float sn = sin(ph);
+    float fd = 1.0 - smoothstep(0.05, 0.18, px / 80.0);
+    hb += (1.0 - sqrt(sn * sn + 0.05)) * 7.5 * fd * uDune * uDuneK * dry;
+  }
+  // grão fino (só no ladrilho de perto): pedrisco e ondulações de 8 m a 0,6 m, somem antes de serrilhar
+  if (uDuneK < 0.5) {
+    float fa = 0.18; float ff = 1.0 / 8.0;
+    for (int i = 0; i < 4; i++) {
+      float fade = 1.0 - smoothstep(0.05, 0.16, ff * px);
+      hb += (gN(vFlat * ff + 70.0 + float(i) * 13.0) - 0.5) * fa * fade;
+      ff *= 2.4; fa *= 0.5;
+    }
+  }
+  hb *= (1.0 - gWet * 0.95) * (1.0 + rockK);
+  vec2 dH = clamp(vec2(dFdx(hb), dFdy(hb)), vec2(-0.6 * px), vec2(0.6 * px));
+  vec3 sx = dFdx(-vViewPosition), sy = dFdy(-vViewPosition);
+  vec3 r1 = cross(sy, n), r2 = cross(n, sx);
+  float det = dot(sx, r1);
+  n = normalize(abs(det) * n - sign(det) * (dH.x * r1 + dH.y * r2));
+}
+vec3 waterSky(vec3 n) {
+  float F = 0.02 + 0.98 * pow(1.0 - clamp(dot(n, normalize(vViewPosition)), 0.0, 1.0), 5.0);
+  return uSky * F * gWet * uWater;
+}`;
+
 function surfaceColor(p, spec, life) {
   const k = p.typeKey, N = spec.N;
   const pal = makePalette(p.type.palette);
@@ -276,8 +395,8 @@ function surfaceColor(p, spec, life) {
         if (above < 0.7) c = wetSand;
         else if (above < 2.2) c = mixRgb(wetSand, sand, (above - 0.7) / 1.5);
         else c = k === 'exuberante' ? mixRgb(mixRgb(jungle, jungle2, n), moss, strata * 0.25) : mixRgb(grass, sand, n * 0.32);
-        if (steep > 0.65) c = mixRgb(c, mixRgb(darkRock, rock, strata), clamp((steep - 0.65) * 2.4, 0, 1));
-        if (above > 36 + n * 6) c = mixRgb(c, snow, clamp((above - 36 - n * 6) / 5, 0, 1));
+        if (steep > 0.5) c = mixRgb(c, mixRgb(darkRock, rock, strata), clamp((steep - 0.5) * 1.2, 0, 0.9));
+        if (above > 1150 + n * 160) c = mixRgb(c, snow, clamp((above - 1150 - n * 160) / 90, 0, 1));
         break;
       }
       case 'gelado':
@@ -301,7 +420,7 @@ function surfaceColor(p, spec, life) {
         break;
       case 'desertico':
         c = pal(0.34 + n * 0.42 + clamp(h / 120, -0.2, 0.22));
-        if (steep > 0.62) c = mixRgb(c, mixRgb(pal(0.15), pal(0.75), strata), clamp((steep - 0.62) * 2.2, 0, 0.88));
+        if (steep > 0.45) c = mixRgb(c, mixRgb(pal(0.15), pal(0.75), strata), clamp((steep - 0.45) * 1.0, 0, 0.7));
         break;
       default:
         c = pal(0.28 + n * 0.56 + clamp(h / 200, -0.15, 0.15));
@@ -342,7 +461,7 @@ const Surface = {
     canvas.addEventListener('pointermove', e => {
       const d = this.drag, s = G.surface || G.deck;
       if (!d || d.id !== e.pointerId || !s) return;
-      if (s.phase !== 'flight' && s.phase !== 'walk') return;
+      if (s.phase !== 'walk') return;
       s.yawOff += (e.clientX - d.x) * 0.006;
       s.pitch = clamp(s.pitch + (e.clientY - d.y) * 0.004, G.deck ? -1.3 : -0.35, 1.25);
       d.x = e.clientX;
@@ -354,12 +473,14 @@ const Surface = {
   },
 
   // ---- Pouso e decolagem ----
-  enter(p) {
+  enter(p, arr) {
     const S = G.S;
     const d = describePlanet(p);
     const spec = terrainSpec(p);
     this.spec = spec;
     this.seed = p.seed;
+    this.pType = p.typeKey;
+    this.groundU = null; // uniformes do chão são por planeta
     this.level = spec.liquid ? spec.liquid.level : -Infinity;
     this.color = surfaceColor(p, spec, d.life);
     this.props = propSpec(p, d.life);
@@ -370,8 +491,183 @@ const Surface = {
     const flat = (x, y) => Math.abs(H(x + 6, y) - H(x - 6, y)) + Math.abs(H(x, y + 6) - H(x, y - 6)) < 4.2;
     const rng = makeRng(hash32(p.seed, 4711));
 
+    const sx = 0, sy = 0;
+    const shipA = rng.range(0, TAU);
+    const s = {
+      p, d, phase: 'flight', t: 0, flightT: 0, landed: false, lz: null,
+      shipX: sx, shipY: sy, shipA, shipZ: 0, shipSpeed: 30, shipVh: 0, shipBank: 0, thrust: 0, bumpCd: 0,
+      x: sx, y: sy, h: 0, vh: 0, vx: 0, vy: 0, a: shipA, onGround: true, jumpHeld: false,
+      jet: 100, jetting: false,
+      o2: 100, camYaw: shipA, yawOff: 0, pitch: 0.85, walk: 0, stepSin: 0,
+      collectI: -1, collectP: 0, podP: 0, hazard: null, warned: new Set(),
+      samples: [], ruins: null, missionPod: null, fauna: [], fliers: [],
+      skyShips: [], skyTimer: 8 + Math.random() * 15,
+      entry: { u: 0, atmo: d.pressure >= 0.12 },
+      entryHeat: 0, pitchOv: 0, shake: 0, fovK: 0, cloudWipe: 0, cinema: 1, cinemaCur: 1,
+      lastZ: 0, ringT: 1, toZ0: 0, ventTimer: 0,
+    };
+
+    this.build(s, rng);
+    G.surface = s;
+    this.job = this.terrainJob(0, 0);
+    for (let r = this.job.next(); ; r = this.job.next()) if (r.done) { this.job = null; this.commitTerrain(r.value); break; }
+    this.setupGlobe(s, arr);
+
+    this.setHud(true);
+    this.setTouchLabels('flight');
+    $('#sf-g').textContent = `${fmtNum(d.g, 2)} g`;
+    $('#sf-t').textContent = `${d.temp} °C`;
+    G.warpFx = 0;
+    Sfx.setEngine(0.6, false);
+    UI.toast((typeof Missions !== 'undefined' && Missions.planetMissionFor(p))
+      ? `Aproximação de ${p.name}: sinal da Sonda da Guilda captado na superfície!`
+      : `Aproximação de ${p.name}. Você está no controle: mire a atmosfera e desça.`, 'info');
+  },
+
+  // Monta o globo em escala real, a nave nova e o pipeline físico de luz.
+  setupGlobe(s, arr) {
+    const T = THREE;
+    Globe.build(this.scene, s.p, s.d, arr);
+    Flight.arrive(s, arr);
+    this.elevNT = arr.nT ? arr.nT.clone().normalize() : null;
+    this.atBase = false;
+    this.tether = null;
+    this.cityNight = null;
+    this.baseClimber = null;
+    this.termNight = null;
+    this.cat = null;
+    this.baseH = undefined;
+    this.rideClimber = null;
+    this.elevBeacons = [];
+    if (this.elevNT) {
+      this.tether = ElevatorArt.tether(EXIT_ALT + 20000);
+      this.scene.add(this.tether);
+      this.elevBeacons.push(this.tether.userData.beaconMat);
+      // cabine que leva a nave pelo cabo (a da base fica estacionada no pórtico)
+      this.rideClimber = ElevatorArt.climber();
+      this.rideClimber.visible = false;
+      this.scene.add(this.rideClimber);
+      this.elevBeacons.push(this.rideClimber.userData.beaconMat);
+    }
+    if (arr.elevator && this.elevNT) {
+      s.phase = 'elevator';
+      s.elevDir = -1;
+      s.elevV = 1500;
+      s.elevH = s.P.length() - PR;
+      Flight.active = false;
+      Globe.setAnchor(this.elevNT);
+    }
+    this.scene.fog = null;
+    // o mesmo céu profundo do espaço (a atmosfera o apaga de dia e o deixa aparecer à noite e no alto)
+    this.scene.background = Skybox.rt ? Skybox.rt.texture : null;
+    if (this.skyDome) this.skyDome.visible = false;
+    if (this.skirt) this.skirt.visible = false;
+    if (this.skyBodies) for (const c of this.skyBodies.children) c.visible = !!(this.auroraMat && c.material === this.auroraMat);
+    if (this.liquid) this.liquid.scale.setScalar(SURF_SIZE / (SURF_SIZE * 2.4));
+    if (this.liqMat) { this.liqMat.uniforms.fogNear.value = 1e8; this.liqMat.uniforms.fogFar.value = 1e9; }
+    if (this.spk) Post.fxLayer(this.spk);
+    if (this.jet) Post.fxLayer(this.jet);
+    if (this.jetGlow) Post.fxLayer(this.jetGlow);
+    for (const o of [this.plasma, this.plasmaCone]) if (o) o.visible = false;
+    const M = Flight.model;
+    this.scene.add(M.fx, M.plasmaG, M.plasmaLight);
+    Post.linearize(this.scene);
+    this.curveScene(this.groundG);
+    this.buildRings();
+    const flora = Flora.build(this, s.p);
+    if (flora) { this.groundG.add(flora); Post.linearize(flora); this.curveScene(flora); }
+    this.dayK = 1;
+    s.cinema = 0; s.cinemaCur = 0;
+    this.camera.far = 6.5e5;
+    this.camera.updateProjectionMatrix();
+    this.tmpC = new T.Color();
+    this.tmpT = new T.Vector3();
+    this.tmpP = new T.Vector3();
+  },
+
+  // A superfície detalhada acaba de ser presa ao globo (a nave desceu abaixo de LOCK_ALT).
+  onLock() {
+    const s = G.surface;
+    // O relevo passa a seguir os continentes e mares do mapa do planeta em volta do ponto de pouso
+    this.baseHeight ||= this.spec.height;
+    this.spec.height = Globe.makeMacro(this.baseHeight, this.spec.liquid);
+    if (this.atBase) {
+      const H0 = this.spec.height, lv = this.level;
+      const hb = (this.baseH = Math.max(H0(0, 0), (isFinite(lv) ? lv : -1e9) + 8, -400));
+      this.spec.height = (x, y) => {
+        const d = Math.hypot(x, y);
+        const h = H0(x, y);
+        return d > 3200 ? h : lerp(hb, h, smooth(clamp((d - 450) / 2750, 0, 1)));
+      };
+    }
+    this.placeContent(s);
+    this.job = null;
+    this.hs = null;
+    this.gcx = this.gcy = 1e9;
+    this.terrain.visible = false;
+    this.tileReady = false;
+    for (const L of this.rings || []) { L.job = null; L.ready = false; L.mesh.visible = false; }
+    this.pumpTerrain(30);
+  },
+
+  setGround(on) {
+    this.groundOn = on;
+    if (this.groundG) this.groundG.visible = on;
+  },
+
+  // Saída para o espaço: a nave cruzou EXIT_ALT subindo.
+  exitToSpace() {
+    const s = G.surface;
+    if (!s || s.exiting) return;
+    s.exiting = true;
+    const p = s.p, P = s.P, V = s.V;
+    if (Space3D.ready) {
+      const P0 = P.clone(), V0 = V.clone(), Q0 = s.Q.clone();
+      Fade.request(() => {
+        this.leave();
+        G.veil = 0;
+        Space3D.resumeFromSurface(p, P0, V0, Q0, !!s.elevUp);
+        UI.toast(`Órbita alta alcançada. ${p.name} fica para trás.`, 'info');
+        writeSave();
+      });
+      return;
+    }
+    Fade.request(() => {
+      const sh = G.S.ship;
+      let dx = P.x, dy = P.z;
+      const l = Math.hypot(dx, dy) || 1;
+      dx /= l; dy /= l;
+      sh.x = p.x + dx * (p.r + 70);
+      sh.y = p.y + dy * (p.r + 70);
+      const vx = V.x, vy = V.z, vl = Math.hypot(vx, vy) || 1;
+      sh.a = Math.atan2(vy, vx);
+      sh.vx = dx * 60 + (vx / vl) * 40;
+      sh.vy = dy * 60 + (vy / vl) * 40;
+      G.cam.x = sh.x;
+      G.cam.y = sh.y;
+      this.leave();
+      G.veil = 0;
+      G.transit = { kind: 'out', p, t: 0, z0: G.cam.targetZoom, cam: { D: 90, pitch: 0.2, yaw: sh.a, k: 1 } };
+      UI.toast(`Órbita alta alcançada. ${p.name} fica para trás.`, 'info');
+      writeSave();
+    });
+  },
+
+  // Monta a região de pouso em volta do ponto sob a nave (chamado quando a superfície se prende ao globo).
+  placeContent(s) {
+    const T = THREE, S = G.S, p = s.p, d = s.d;
+    if (this.contentG) {
+      this.contentG.traverse(o => { if (o.geometry && !o.isSprite) o.geometry.dispose(); if (o.material && !o.isSprite) o.material.dispose?.(); });
+      this.contentG.parent?.remove(this.contentG);
+    }
+    s.samples = []; s.ruins = null; s.missionPod = null; s.fauna = []; s.fliers = [];
+    this.fixedColliders = [{ x: 1e9, y: 1e9, r: 0 }];
+    const H = this.spec.height, lv = this.level;
+    const dry = (x, y, m = 1.2) => H(x, y) > lv + m;
+    const flat = (x, y) => Math.abs(H(x + 6, y) - H(x - 6, y)) + Math.abs(H(x, y + 6) - H(x, y - 6)) < 4.2;
+    const rng = makeRng(hash32(p.seed, 4711));
     let sx = 0, sy = 0;
-    search: for (let r = 0; r <= 1600; r += 24) {
+    search: for (let r = 0; r <= 7000; r += r < 900 ? 24 : 90) {
       for (let k = 0; k < 16; k++) {
         const a = (k / 16) * TAU;
         const x = Math.cos(a) * r, y = Math.sin(a) * r;
@@ -389,21 +685,7 @@ const Surface = {
       return [cx + Math.cos(a) * 20, cy + Math.sin(a) * 20];
     };
 
-    const shipA = rng.range(0, TAU);
-    const s = {
-      p, d, phase: 'entry', t: 0, flightT: 0, landed: false,
-      shipX: sx, shipY: sy, shipA, shipZ: 0, shipSpeed: 30, shipVh: 0, shipBank: 0, thrust: 0, bumpCd: 0,
-      x: sx, y: sy, h: 0, vh: 0, vx: 0, vy: 0, a: shipA, onGround: true, jumpHeld: false,
-      jet: 100, jetting: false,
-      o2: 100, camYaw: shipA, yawOff: 0, pitch: 0.85, walk: 0, stepSin: 0,
-      collectI: -1, collectP: 0, podP: 0, hazard: null, warned: new Set(),
-      samples: [], ruins: null, missionPod: null, fauna: [], fliers: [],
-      skyShips: [], skyTimer: 8 + Math.random() * 15,
-      entry: { u: 0, atmo: d.pressure >= 0.12 },
-      entryHeat: 0, pitchOv: 0, shake: 0, fovK: 0, cloudWipe: 0, cinema: 1, cinemaCur: 1,
-      lastZ: 0, ringT: 1, toZ0: 0, ventTimer: 0,
-    };
-
+    s.lz = { x: sx, y: sy };
     const saved = S.samples[p.id] || [];
     const base = SURFACE_SAMPLES[p.typeKey];
     const bio = BIO_SAMPLES[d.life];
@@ -453,23 +735,426 @@ const Surface = {
       }
     }
 
-    this.build(s, rng);
-    G.surface = s;
-    this.job = this.terrainJob(Math.round(sx / SURF_STEP) * SURF_STEP, Math.round(sy / SURF_STEP) * SURF_STEP);
-    for (let r = this.job.next(); ; r = this.job.next()) if (r.done) { this.job = null; this.commitTerrain(r.value); break; }
-    s.shipZ = this.groundAt(sx, sy) + ENTRY_ALT;
-    s.lastZ = s.shipZ;
-    this.applySky();
+    const before = new Set(this.scene.children);
+    if (this.atBase) this.buildBase(s);
+    this.buildSamples(s);
+    if (s.missionPod) this.buildMissionPod(s);
+    if (s.ruins) this.buildRuins(s);
+    if (s.fauna.length) this.buildFauna(s);
+    if (s.fliers.length) this.buildFliers(s);
+    this.contentG = new T.Group();
+    for (const o of this.scene.children.filter(o => !before.has(o))) this.contentG.add(o);
+    this.groundG.add(this.contentG);
+    Post.linearize(this.contentG);
+    this.curveScene(this.contentG);
+  },
 
-    this.setHud(true);
-    this.setTouchLabels('flight');
-    $('#sf-g').textContent = `${fmtNum(d.g, 2)} g`;
-    $('#sf-t').textContent = `${d.temp} °C`;
-    G.warpFx = 0.9;
-    Sfx.setEngine(0.6, false);
-    UI.toast(activeMis
-      ? `Reentrada em ${p.name}: sinal da Sonda da Guilda captado na superfície!`
-      : `Reentrada em ${p.name}: a Andorinha assume a descida.`, 'info');
+
+  // ---- Curvatura do planeta em tudo o que está no chão (queda d²/2R em relação ao ponto sob a nave) ----
+  curveScene(root) {
+    const U = this.curveU;
+    root.traverse(o => {
+      if (!o.isMesh || o.isSprite) return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) {
+        if (!m || m.isShaderMaterial || m.userData.curved || m.userData.ring) continue;
+        m.userData.curved = true;
+        const prev = m.onBeforeCompile;
+        m.onBeforeCompile = (sh, r) => {
+          if (prev) prev.call(m, sh, r);
+          if (!sh.vertexShader.includes('#include <project_vertex>')) return;
+          sh.uniforms.uQc = U.uQc; sh.uniforms.uRc = U.uRc;
+          sh.vertexShader = 'uniform vec2 uQc; uniform float uRc;\n' + sh.vertexShader.replace('#include <project_vertex>', `
+            vec4 mvPosition = vec4(transformed, 1.0);
+            #ifdef USE_INSTANCING
+              mvPosition = instanceMatrix * mvPosition;
+            #endif
+            mvPosition = modelMatrix * mvPosition;
+            { vec2 cvR2 = mvPosition.xz - uQc; mvPosition.y -= dot(cvR2, cvR2) / (2.0 * uRc); }
+            mvPosition = viewMatrix * mvPosition;
+            gl_Position = projectionMatrix * mvPosition;`);
+        };
+        const prevKey = m.customProgramCacheKey ? m.customProgramCacheKey.bind(m) : () => '';
+        m.customProgramCacheKey = () => prevKey() + '|curve';
+        m.needsUpdate = true;
+      }
+    });
+  },
+
+  // Uniformes do detalhe de chão, compartilhados pelo ladrilho de perto e pelos anéis
+  ensureGroundU() {
+    if (this.groundU) return this.groundU;
+    const T = THREE, liq = this.spec.liquid;
+    const lin = c => new T.Color(c[0] / 255, c[1] / 255, c[2] / 255).convertSRGBToLinear();
+    const rk = this.color(0, 0, 60, 1.2);
+    const deep = !liq ? [8, 26, 44] : liq.kind === 'lava' ? [235, 96, 28] : liq.kind === 'acid' ? [92, 112, 30] : [6, 24, 42];
+    this.deepSRGB = deep;
+    const k = this.pType;
+    const TA = { oceanico: [0.45, 0.62, 0.4], exuberante: [0.42, 0.58, 0.38], desertico: [0.72, 0.56, 0.44], rochoso: [0.6, 0.6, 0.63],
+      gelado: [0.8, 0.9, 1.0], vulcanico: [0.36, 0.3, 0.3], toxico: [0.62, 0.7, 0.42], cristalino: [0.82, 0.72, 1.0] }[k] || [0.6, 0.6, 0.6];
+    const TB = { oceanico: [128, 118, 72], exuberante: [96, 112, 52], desertico: [214, 205, 190], rochoso: [150, 140, 125],
+      gelado: [235, 240, 248], vulcanico: [90, 70, 60], toxico: [170, 170, 80], cristalino: [210, 200, 240] }[k] || [150, 140, 125];
+    return (this.groundU = {
+      uSky: { value: new T.Color(0.2, 0.3, 0.5) }, uRock: { value: lin(rk) }, uDeep: { value: lin(deep) },
+      uWater: { value: liq && liq.kind === 'water' ? 1 : 0.15 },
+      uTintA: { value: new T.Vector3(...TA) }, uTintB: { value: lin(TB) },
+      uCity: { value: new T.Vector3(0, 0, 0) },
+      uDune: { value: k === 'desertico' ? 1 : 0 },
+    });
+  },
+
+  // ---- Anéis de terreno em resolução decrescente até o horizonte (curvatura exata da esfera) ----
+  buildRings() {
+    const T = THREE;
+    this.rings = [];
+    this.ensureGroundU();
+    const defs = [[6000, 96], [24000, 96], [96000, 96]];
+    defs.forEach(([size, n], li) => {
+      const N1 = n + 1, step = size / n;
+      const pos = new Float32Array(N1 * N1 * 3), nor = new Float32Array(N1 * N1 * 3), col = new Float32Array(N1 * N1 * 3);
+      for (let j = 0; j < N1; j++) for (let i = 0; i < N1; i++) {
+        const o = (j * N1 + i) * 3;
+        pos[o] = (i - n / 2) * step; pos[o + 2] = (j - n / 2) * step; nor[o + 1] = 1;
+      }
+      const idx = new Uint32Array(n * n * 6);
+      let q = 0;
+      for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+        const a = j * N1 + i, b = a + 1, c = a + N1, d = c + 1;
+        idx[q++] = a; idx[q++] = c; idx[q++] = d; idx[q++] = a; idx[q++] = d; idx[q++] = b;
+      }
+      const g = new T.BufferGeometry();
+      g.setAttribute('position', new T.BufferAttribute(pos, 3).setUsage(T.DynamicDrawUsage));
+      g.setAttribute('normal', new T.BufferAttribute(nor, 3).setUsage(T.DynamicDrawUsage));
+      g.setAttribute('color', new T.BufferAttribute(col, 3).setUsage(T.DynamicDrawUsage));
+      g.setAttribute('aWet', new T.BufferAttribute(new Float32Array(N1 * N1), 1).setUsage(T.DynamicDrawUsage));
+      g.setAttribute('aSun', new T.BufferAttribute(new Float32Array(N1 * N1).fill(1), 1).setUsage(T.DynamicDrawUsage));
+      g.setIndex(new T.BufferAttribute(idx, 1));
+      const U = {
+        uQ: this.curveU.uQc, uC: { value: new T.Vector2() }, uHalf: { value: size / 2 }, uR: { value: PR },
+        uOuter: { value: li === defs.length - 1 ? 1 : 0 }, uIn: { value: new T.Vector2() }, uInHalf: { value: 0 },
+        uDrop: { value: step * 0.18 }, uDuneK: { value: 1 },
+      };
+      const mat = new T.MeshStandardMaterial({ vertexColors: true, roughness: 0.93, metalness: 0 });
+      mat.userData.ring = true;
+      mat.extensions = { derivatives: true };
+      Object.assign(U, this.groundU);
+      mat.onBeforeCompile = sh => {
+        Object.assign(sh.uniforms, U);
+        sh.vertexShader = 'uniform vec2 uQ; uniform vec2 uC; uniform float uHalf; uniform float uR; uniform float uOuter; varying vec2 vFlat; attribute float aWet; varying float vWet; varying vec3 vUpV; attribute float aSun; varying float vSun; uniform vec2 uIn; uniform float uInHalf; uniform float uDrop; varying float vHgt;\n' + sh.vertexShader
+          .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>
+            vec2 cvRel = (position.xz + uC) - uQ;
+            float cvD = length(cvRel);
+            float cvTh = cvD / uR;
+            vec2 cvDir = cvD > 1e-3 ? cvRel / cvD : vec2(0.0);
+            float cvS = sin(cvTh), cvCo = cos(cvTh);
+            vUpV = normalize(normalMatrix * vec3(cvDir.x * cvS, cvCo, cvDir.y * cvS));
+            objectNormal = normalize(objectNormal + vec3(cvDir.x * cvS, cvCo - 1.0, cvDir.y * cvS) * objectNormal.y);`)
+          .replace('#include <begin_vertex>', `#include <begin_vertex>
+            vWet = aWet; vSun = aSun; vHgt = transformed.y;
+            vFlat = position.xz + uC;
+            float cvT = max(abs(position.x), abs(position.z)) / uHalf;
+            float cvH = mix(transformed.y, 0.0, uOuter * smoothstep(0.86, 1.0, cvT));
+            // embaixo da malha mais fina (que se desfaz por cima), o anel afunda um pouco: sem briga de profundidade
+            if (uInHalf > 0.0) {
+              float inE = max(abs(vFlat.x - uIn.x), abs(vFlat.y - uIn.y)) / (uInHalf / 0.72);
+              cvH -= uDrop * (1.0 - smoothstep(1.0, 1.08, inE));
+            }
+            float cvRR = uR + cvH;
+            transformed.xz = (uQ - uC) + cvDir * cvRR * cvS;
+            transformed.y = cvRR * cvCo - uR;`);
+        sh.fragmentShader = 'uniform vec2 uIn; uniform float uInHalf; varying vec2 vFlat; varying float vSun; uniform vec2 uC; uniform float uHalf; uniform float uOuter;\n' + sh.fragmentShader
+          .replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n  reflectedLight.directDiffuse *= vSun; reflectedLight.directSpecular *= vSun;')
+          .replace('#include <common>', '#include <common>\n' + GROUND_DETAIL_GLSL)
+          .replace('void main() {', `void main() {
+  if (uInHalf > 0.0 && max(abs(vFlat.x - uIn.x), abs(vFlat.y - uIn.y)) < uInHalf) discard;
+  // a borda de cada anel se desfaz em manchas sobre o anel de fora: sem divisa reta entre resoluções
+  if (uOuter < 0.5) {
+    float re = max(abs(vFlat.x - uC.x), abs(vFlat.y - uC.y)) / uHalf;
+    float rf = smoothstep(0.74, 0.97, re);
+    if (rf > 0.0 && rf > gN(vFlat / (uHalf * 0.06)) * 0.65 + gN(vFlat / (uHalf * 0.016) + 5.0) * 0.35) discard;
+  }`)
+          .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n  roughnessFactor = mix(roughnessFactor, 0.07, calcWet() * uWater);')
+          .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n  groundDetail(normal, diffuseColor.rgb);')
+          .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n  totalEmissiveRadiance += waterSky(normal);');
+      };
+      mat.customProgramCacheKey = () => 'ring12';
+      const mesh = new T.Mesh(g, mat);
+      mesh.frustumCulled = false;
+      mesh.visible = false;
+      this.groundG.add(mesh);
+      Post.linearize(mesh);
+      this.rings.push({ size, n, step, mesh, U, job: null, ready: false, cx: 1e9, cy: 1e9 });
+    });
+  },
+
+  *ringJob(L, cx, cy) {
+    const n = L.n, N1 = n + 1, st = L.step, H = this.spec.height, lv = this.level, liq = this.spec.liquid;
+    const smp = Globe.sampler;
+    const hs = new Float32Array(N1 * N1), col = new Float32Array(N1 * N1 * 3), nor = new Float32Array(N1 * N1 * 3);
+    const wetA = new Float32Array(N1 * N1);
+    const fx0 = Globe.qx, fy0 = Globe.qy;
+    const x0 = cx - L.size / 2, y0 = cy - L.size / 2;
+    for (let j = 0; j < N1; j++) {
+      for (let i = 0; i < N1; i++) hs[j * N1 + i] = H(x0 + i * st, y0 + j * st);
+      if (j % 6 === 5) yield;
+    }
+    for (let j = 0; j < N1; j++) {
+      for (let i = 0; i < N1; i++) {
+        const k = j * N1 + i;
+        const hL = hs[i > 0 ? k - 1 : k], hR = hs[i < n ? k + 1 : k], hD = hs[j > 0 ? k - N1 : k], hU = hs[j < n ? k + N1 : k];
+        const dhx = hR - hL, dhy = hU - hD, span = 2 * st;
+        const nl = Math.hypot(dhx, span, dhy);
+        const wx = x0 + i * st, wy = y0 + j * st;
+        const wet = liq && hs[k] < lv;
+        let c;
+        if (wet) {
+          c = this.color(wx, wy, lv + 0.3, 0);
+          nor[k * 3] = 0; nor[k * 3 + 1] = 1; nor[k * 3 + 2] = 0;
+        } else {
+          c = this.color(wx, wy, hs[k], Math.hypot(dhx, dhy) / span);
+          nor[k * 3] = -dhx / nl; nor[k * 3 + 1] = span / nl; nor[k * 3 + 2] = -dhy / nl;
+        }
+        wetA[k] = liq ? clamp(hs[k] - lv, -60, 60) : 60;
+        if (smp) {
+          // a mistura com a cor do mapa depende só da distância (não da borda de cada anel): sem divisa reta entre anéis
+          const e = smooth(clamp((Math.max(Math.abs(wx - fx0), Math.abs(wy - fy0)) - 20000) / 28000, 0, 1));
+          const t = wet ? 0.12 + 0.6 * e : 0.28 + 0.72 * e;
+          c = mixRgb(c, [smp(wx, wy, 0), smp(wx, wy, 1), smp(wx, wy, 2)], t);
+        }
+        const dk = 0.78; // mesmo escurecimento médio da textura de microdetalhe do ladrilho
+        col[k * 3] = (c[0] / 255) * dk; col[k * 3 + 1] = (c[1] / 255) * dk; col[k * 3 + 2] = (c[2] / 255) * dk;
+        if (wet) hs[k] = lv;
+      }
+      if (j % 8 === 7) yield;
+    }
+    // Sombra dos morros: de cada vértice, anda na direção do sol pela grade de alturas e vê se algo tapa
+    const sunA = new Float32Array(N1 * N1).fill(1);
+    const sd = Globe.sunD;
+    const sh = Math.hypot(sd.x, sd.z);
+    if (sd.y > 0.0 && sh > 1e-3 && sd.y / sh < 1.2) {
+      const ux = sd.x / sh, uy = sd.z / sh, tanE = sd.y / sh;
+      const hAt = (fx, fy) => {
+        const i0 = Math.floor(fx), j0 = Math.floor(fy);
+        if (i0 < 0 || j0 < 0 || i0 >= n || j0 >= n) return -1e9;
+        const tx = fx - i0, ty = fy - j0, k0 = j0 * N1 + i0;
+        return (hs[k0] * (1 - tx) + hs[k0 + 1] * tx) * (1 - ty) + (hs[k0 + N1] * (1 - tx) + hs[k0 + N1 + 1] * tx) * ty;
+      };
+      for (let j = 0; j < N1; j++) {
+        for (let i = 0; i < N1; i++) {
+          const k = j * N1 + i, h0 = hs[k];
+          let vis = 1, d = 1;
+          for (let q = 0; q < 22 && vis > 0; q++) {
+            const hk = hAt(i + ux * d, j + uy * d);
+            if (hk < -1e8) break;
+            const clear = h0 + d * st * tanE - hk;
+            vis = Math.min(vis, clamp(clear / (d * st * 0.035) + 0.5, 0, 1));
+            d *= 1.22; d += 0.3;
+          }
+          sunA[k] = vis;
+        }
+        if (j % 12 === 11) yield;
+      }
+    }
+    return { cx, cy, hs, col, nor, wetA, sunA };
+  },
+
+  commitRing(L, { cx, cy, hs, col, nor, wetA, sunA }) {
+    const g = L.mesh.geometry, pos = g.attributes.position;
+    g.attributes.aSun.array.set(sunA); g.attributes.aSun.needsUpdate = true;
+    g.attributes.aWet.array.set(wetA); g.attributes.aWet.needsUpdate = true;
+    for (let k = 0; k < hs.length; k++) pos.array[k * 3 + 1] = hs[k];
+    pos.needsUpdate = true;
+    g.attributes.color.array.set(col); g.attributes.color.needsUpdate = true;
+    g.attributes.normal.array.set(nor); g.attributes.normal.needsUpdate = true;
+    L.mesh.position.set(cx, 0, cy);
+    L.U.uC.value.set(cx, cy);
+    L.cx = cx; L.cy = cy;
+    L.ready = true;
+    L.mesh.visible = true;
+  },
+
+  pumpRings(budgetMs = 3) {
+    if (!this.rings) return;
+    const t0 = performance.now();
+    const fx = Globe.qx, fy = Globe.qy;
+    for (const L of this.rings) {
+      if (!L.job) {
+        const snap = L.step * 4;
+        if (L.ready && Math.max(Math.abs(fx - L.cx), Math.abs(fy - L.cy)) < L.step * 8) continue;
+        L.job = this.ringJob(L, Math.round(fx / snap) * snap, Math.round(fy / snap) * snap);
+      }
+      while (performance.now() - t0 < budgetMs) {
+        const r = L.job.next();
+        if (r.done) { L.job = null; this.commitRing(L, r.value); break; }
+      }
+      if (performance.now() - t0 >= budgetMs) return;
+    }
+  },
+
+
+  // ---- Civilizações: base do elevador, cidade e catapulta ----
+  buildBase(s) {
+    const T = THREE, hb = this.baseH, H = this.spec.height, lv = this.level, p = s.p;
+    s.lz = { x: 0, y: 60 };
+    const g = new T.Group();
+    const conc = new T.MeshStandardMaterial({ color: 0x9aa3b4, roughness: 0.8, metalness: 0.2 });
+    const dark = new T.MeshStandardMaterial({ color: 0x2a3142, roughness: 0.6, metalness: 0.5 });
+    const glow = new T.MeshStandardMaterial({ color: 0x6fe3ff, emissive: 0x6fe3ff, emissiveIntensity: 1.2 });
+    // base do elevador: laje hexagonal, torre de ancoragem, pórtico, terminais e cabine (js/elevator.js)
+    const EB = ElevatorArt.base(hb, p, this.ensureGroundU());
+    g.add(EB.group);
+    this.baseClimber = EB.climber;
+    this.termNight = EB.night;
+    this.elevBeacons = (this.elevBeacons || []).concat(EB.beaconMats);
+    for (const c of EB.colliders) { this.colliders?.push(c); this.fixedColliders.push(c); }
+
+    // Cidade: quadras com avenidas, prédios de vários tipos, vidro de dia e janelas acesas à noite
+    const CT = ElevatorArt.city(hb, p, H, lv, {
+      groundU: this.ensureGroundU(),
+      skip: (bx, by) => p.civ >= 3 && bx > 0 && Math.abs(by) < 160, // corredor da catapulta
+    });
+    g.add(CT.group);
+    this.cityNight = CT.mat.userData.uNight;
+    this.ensureGroundU().uCity.value.set(0, 0, CT.radius);
+
+    // Catapulta eletromagnética (nível 3): trilho de 20 km subindo até 9 km de altitude
+    this.cat = null;
+    if (p.civ >= 3) {
+      const L0 = 200, Lh = 20000, topH = 9000;
+      const ang = Math.atan2(topH - hb, Lh);
+      const L = Math.hypot(Lh, topH - hb);
+      const rail = new T.Mesh(new T.BoxGeometry(1, 1, 1), dark);
+      rail.scale.set(L, 6, 18);
+      rail.position.set(L0 + Lh / 2, hb + (topH - hb) / 2, 0);
+      rail.rotation.z = ang;
+      g.add(rail);
+      for (const zz of [-8, 8]) {
+        const strip = new T.Mesh(new T.BoxGeometry(1, 1, 1), glow);
+        strip.scale.set(L, 1, 1.2);
+        strip.position.set(L0 + Lh / 2, hb + (topH - hb) / 2 + 3.6, zz);
+        strip.rotation.z = ang;
+        g.add(strip);
+      }
+      for (let u = 1000; u < Lh; u += 1250) {
+        const xh = L0 + u, top = hb + (u / Lh) * (topH - hb), gh = H(xh, 0);
+        const py = new T.Mesh(new T.CylinderGeometry(8, 14, 1, 8), conc);
+        py.scale.y = Math.max(1, top - gh);
+        py.position.set(xh, gh + (top - gh) / 2, 0);
+        g.add(py);
+      }
+      this.cat = { L0, Lh, topH, ang, L };
+    }
+    this.scene.add(g);
+  },
+
+  baseDialog() {
+    const s = G.surface, p = s.p;
+    const buttons = [{ label: 'Subir pelo elevador', primary: true, action: () => this.boardElevator() }];
+    if (p.civ >= 3 && this.cat) buttons.push({ label: 'Lançar pela catapulta', action: () => this.startCatapult() });
+    buttons.push({ label: 'Decolar com a nave', action: () => this.board() });
+    buttons.push({ label: 'Ficar em solo' });
+    UI.dialog({
+      kicker: p.civName, title: `Base do elevador · ${p.name}`,
+      body: `<p>A cabine sobe ${fmtInt(ANCHOR_ALT / 1000)} km pelo cabo até o terminal orbital, sem gastar combustível. A Guilda acopla a Andorinha à cabine para você.</p>` +
+        (p.civ >= 3 ? '<p>A catapulta eletromagnética acelera a nave a 3 km/s num trilho de 20 km e a solta a 9 km de altitude, já a caminho do espaço. O impulso deixa o próximo salto entre estrelas pela metade do preço.</p>' : ''),
+      buttons,
+    });
+  },
+
+  boardElevator() {
+    const s = G.surface;
+    s.phase = 'elevator';
+    s.elevDir = 1;
+    s.elevV = 0;
+    s.elevH = (this.baseH ?? 0) + 0.5;
+    s.o2 = 100;
+    Sfx.setJetpack(false);
+    Sfx.dock();
+  },
+
+  updateElevator(dt) {
+    const s = G.surface, nT = this.elevNT, c = Flight.readInput(dt);
+    const gnd = this.atBase && Globe.locked ? this.baseH ?? 0 : 0;
+    const vt = clamp((s.elevH - gnd) * 0.1 + 20, 20, 3500) * (c.thrust ? 3 : 1);
+    s.elevV += (vt - s.elevV) * (1 - Math.exp(-dt * 1.5));
+    s.elevH += s.elevDir * s.elevV * dt;
+    if (!Globe.locked && s.elevH < LOCK_ALT) {
+      Globe.setAnchor(nT);
+      Globe.locked = true;
+      this.atBase = true;
+      this.onLock();
+    }
+    // a nave vai pendurada no braço da cabine, 20 m ao lado do cabo (o cabo pode não estar na âncora)
+    const [ex, ey] = Globe.proj(nT);
+    s.shipX = ex; s.shipY = ey - 20; s.shipA = 0;
+    s.shipZ = s.elevH;
+    s.shipSpeed = 0; s.shipVh = 0; s.shipBank = 0; s.pitchOv = 0;
+    // estado para a volta ao espaço
+    s.P.copy(nT).multiplyScalar(PR + s.elevH + FL.CLEAR);
+    s.V.copy(nT).multiplyScalar(s.elevDir * s.elevV);
+    Flight.orient(s.Q, new THREE.Vector3(0, 1, 0).cross(nT).normalize(), nT);
+    s.agl = s.elevH - gnd;
+    s.camYaw += angleDiff(s.camYaw, 0.6) * (1 - Math.exp(-dt));
+    R3.camYaw = s.camYaw;
+    s.pitch = lerp(s.pitch, 0.25, 1 - Math.exp(-dt));
+    Sfx.setEngine(0.2);
+    Sfx.setWind(clamp(Flight.density(s.elevH) * s.elevV / 600, 0, 0.6));
+    if (s.elevDir < 0 && s.elevH <= gnd + 0.3) {
+      s.shipZ = gnd;
+      s.phase = 'descent';
+      s.shipZ = gnd + 0.5;
+      UI.toast(`Chegada à base da ${s.p.civName}.`, 'ok');
+    } else if (s.elevDir > 0 && s.elevH > EXIT_ALT) {
+      s.elevUp = true;
+      this.exitToSpace();
+    }
+  },
+
+  startCatapult() {
+    const s = G.surface;
+    s.phase = 'catapult';
+    s.catU = 0;
+    s.catV = 0;
+    s.o2 = 100;
+    Sfx.setJetpack(false);
+    Sfx.warp();
+    UI.toast('Catapulta carregada. Segure firme: 23 G por alguns segundos!', 'info');
+  },
+
+  updateCatapult(dt) {
+    const s = G.surface, C = this.cat;
+    s.catV = Math.min(3000, s.catV + 225 * dt);
+    s.catU += s.catV * dt;
+    const hb = this.baseH ?? 0;
+    const u = Math.min(s.catU, C.L);
+    s.shipX = C.L0 + Math.cos(C.ang) * u;
+    s.shipY = 0;
+    s.shipZ = hb + 7 + Math.sin(C.ang) * u;
+    s.shipA = 0;
+    s.pitchOv = C.ang;
+    s.shipBank = 0;
+    s.shake = 2 + (s.catV / 3000) * 4;
+    s.camYaw += angleDiff(s.camYaw, 0) * (1 - Math.exp(-dt * 3));
+    R3.camYaw = s.camYaw;
+    s.pitch = lerp(s.pitch, 0.18, 1 - Math.exp(-dt * 2));
+    Sfx.setEngine(0.6 + s.catV / 6000, true);
+    if (s.catU >= C.L) {
+      // Solta a nave: daqui em diante é voo livre
+      Globe.frameAt(s.shipX, s.shipY);
+      const n = Globe.unproj(s.shipX, s.shipY, new THREE.Vector3());
+      Flight.initState(s);
+      s.P.copy(n).multiplyScalar(PR + s.shipZ + FL.CLEAR);
+      const dD = new THREE.Vector3(Math.cos(C.ang), Math.sin(C.ang), 0);
+      const dPF = Globe.dirToPF(dD, new THREE.Vector3()).normalize();
+      s.V.copy(dPF).multiplyScalar(s.catV);
+      Flight.orient(s.Q, dPF, n);
+      s.catT = 0;
+      s.phase = 'flight';
+      s.pitchOv = 0;
+      Flight.active = true;
+      G.S.catBoost = true;
+      UI.toast('Lançada! O escudo da catapulta protege o casco do atrito. Próximo salto pela metade do deutério.', 'ok');
+    }
   },
 
   shipAgl() {
@@ -496,6 +1181,9 @@ const Surface = {
     if (why) return UI.toast(`${LAND_WHY[why]}.`, 'bad');
     s.phase = 'descent';
     s.t = 0;
+    s.shipSpeed = s.hs || 0;
+    Flight.active = false;
+    Flight.releaseMouse();
     Sfx.dock();
   },
 
@@ -572,6 +1260,10 @@ const Surface = {
   },
 
   leave() {
+    Flight.active = false;
+    Flight.releaseMouse();
+    if (Globe.group) Globe.dispose();
+    Flora.dispose();
     if (this.scene) this.dispose();
     this.job = null;
     this.drag = null;
@@ -587,6 +1279,7 @@ const Surface = {
 
   act() {
     const s = G.surface;
+    if (s.phase === 'walk' && this.atBase && dist(s.x, s.y, 0, -16) < 24) return this.baseDialog();
     if (s.phase === 'walk' && dist(s.x, s.y, s.shipX, s.shipY) < BOARD_DIST) this.board();
     else if (s.phase === 'flight') this.tryLand();
   },
@@ -642,6 +1335,7 @@ const Surface = {
 
   *terrainJob(cx, cy) {
     const n = SURF_SEG + 1, H = this.spec.height;
+    const smp = Globe.locked ? Globe.sampler : null;
     const hs = new Float32Array(n * n);
     const col = new Float32Array(n * n * 3);
     const nor = new Float32Array(n * n * 3);
@@ -673,7 +1367,8 @@ const Surface = {
         nor[k * 3 + 2] = -dhy / nl;
 
         const steep = Math.hypot(dhx, dhy) / span;
-        const c = this.color(x0 + i * SURF_STEP, y0 + j * SURF_STEP, hs[k], steep);
+        let c = this.color(x0 + i * SURF_STEP, y0 + j * SURF_STEP, hs[k], steep);
+        if (smp) c = mixRgb(c, [smp(x0 + i * SURF_STEP, y0 + j * SURF_STEP, 0), smp(x0 + i * SURF_STEP, y0 + j * SURF_STEP, 1), smp(x0 + i * SURF_STEP, y0 + j * SURF_STEP, 2)], 0.28);
         col[k * 3] = c[0] / 255;
         col[k * 3 + 1] = c[1] / 255;
         col[k * 3 + 2] = c[2] / 255;
@@ -691,7 +1386,7 @@ const Surface = {
       if (Math.max(Math.abs(fx - this.gcx), Math.abs(fy - this.gcy)) < SURF_RECENTER) return;
       this.job = this.terrainJob(Math.round(fx / SURF_STEP) * SURF_STEP, Math.round(fy / SURF_STEP) * SURF_STEP);
     }
-    if (s.phase !== 'walk') budgetMs = 5.5;
+    if (s.phase !== 'walk') budgetMs = Math.max(budgetMs, Quality.level >= 2 ? 4 : 2.5);
     const t0 = performance.now();
     while (performance.now() - t0 < budgetMs) {
       const r = this.job.next();
@@ -718,9 +1413,33 @@ const Surface = {
     if (this.skirt) this.skirt.position.set(cx, this.spec.liquid ? this.level - 3 : -14, cy);
     this.hs = hs;
     this.gcx = cx;
+    if (this.tileU) this.tileU.uTileC.value.set(cx, cy);
     this.gcy = cy;
-    if (this.liquid) this.liquid.position.set(cx, this.level, cy);
+    this.tileReady = true;
+    if (this.terrain) this.terrain.visible = true;
+    if (this.liquid) {
+      this.liquid.position.set(cx, this.level, cy);
+      this.liqMat.uniforms.liqC.value.set(cx, cy);
+      this.liqMat.uniforms.uDepth.value = this.depthTex(hs);
+      this.liqMat.uniforms.uDepthC.value.set(cx, cy);
+    }
     this.scatter(cx, cy);
+  },
+
+  // Profundidade da água sobre o terreno de perto (0..8 m em 0..255), para a espuma e o raso
+  depthTex(hs) {
+    const n = SURF_SEG + 1;
+    if (!this.dTex) {
+      this.dTex = new THREE.DataTexture(new Uint8Array(n * n * 4).fill(255), n, n, THREE.RGBAFormat);
+      this.dTex.magFilter = this.dTex.minFilter = THREE.LinearFilter;
+      this.dTex.needsUpdate = true;
+    }
+    if (hs) {
+      const d = this.dTex.image.data, lv = this.level;
+      for (let k = 0; k < n * n; k++) d[k * 4] = Math.max(0, Math.min(255, ((lv - hs[k]) / 8) * 255));
+      this.dTex.needsUpdate = true;
+    }
+    return this.dTex;
   },
 
   // Textura procedural ladrilhável de microdetalhe + bump-map de superfície por bioma!
@@ -880,6 +1599,7 @@ const Surface = {
     const T = THREE, p = s.p, d = s.d;
     this.building = s;
     const scene = (this.scene = new T.Scene());
+    this.curveU = { uQc: { value: new T.Vector2() }, uRc: { value: PR } };
     this.camera = new T.PerspectiveCamera(62, 1, 0.1, 3600);
     this.v = new T.Vector3();
     this.v2 = new T.Vector3();
@@ -991,6 +1711,8 @@ const Surface = {
     sunLight.shadow.camera.left = -scR; sunLight.shadow.camera.right = scR;
     sunLight.shadow.camera.top = scR; sunLight.shadow.camera.bottom = -scR;
     sunLight.shadow.bias = -0.0012;
+    // com sol rasante o terreno ondulado gera degraus de sombra (acne): desloca a amostra pela normal
+    sunLight.shadow.normalBias = 0.35;
     scene.add(sunLight);
     scene.add(sunLight.target);
 
@@ -1040,13 +1762,36 @@ const Surface = {
     this.terrain = new T.Mesh(tg, new T.MeshStandardMaterial({
       vertexColors: true,
       map: this.detailTex,
-      bumpMap: this.detailTex,
-      bumpScale: icy ? 0.45 : 0.65,
       roughness: icy ? 0.36 : 0.88,
       metalness: p.typeKey === 'cristalino' ? 0.22 : 0.04,
     }));
     this.terrain.receiveShadow = true;
     this.terrain.frustumCulled = false;
+    {
+      // mesma cor natural, variação larga, rocha e relevo fino dos anéis: sem emenda visível entre os dois
+      const tm = this.terrain.material, GU = this.ensureGroundU();
+      this.tileU = { uTileC: { value: new T.Vector2() }, uTileHalf: { value: SURF_SIZE / 2 }, uDuneK: { value: 0 } };
+      const TU = this.tileU;
+      tm.extensions = { derivatives: true };
+      tm.onBeforeCompile = sh => {
+        Object.assign(sh.uniforms, GU, TU);
+        sh.vertexShader = 'varying vec2 vFlat; varying float vWet; varying vec3 vUpV; varying float vHgt;\n' + sh.vertexShader
+          .replace('#include <begin_vertex>', `#include <begin_vertex>
+            vFlat = (modelMatrix * vec4(transformed, 1.0)).xz; vWet = 60.0; vHgt = transformed.y;
+            vUpV = normalize(normalMatrix * vec3(0.0, 1.0, 0.0));`);
+        sh.fragmentShader = 'varying vec2 vFlat; uniform vec2 uTileC; uniform float uTileHalf;\n' + sh.fragmentShader
+          .replace('#include <common>', '#include <common>\n' + GROUND_DETAIL_GLSL)
+          .replace('void main() {', `void main() {
+  // a borda do ladrilho se desfaz em manchas irregulares sobre o anel de baixo: nada de quadrado
+  {
+    float tEdge = max(abs(vFlat.x - uTileC.x), abs(vFlat.y - uTileC.y)) / uTileHalf;
+    float tFade = smoothstep(0.72, 0.97, tEdge);
+    if (tFade > 0.0 && tFade > gN(vFlat / 90.0) * 0.75 + gN(vFlat / 30.0 + 5.0) * 0.25) discard;
+  }`)
+          .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n  groundDetail(normal, diffuseColor.rgb);');
+      };
+      tm.customProgramCacheKey = () => 'tileG8';
+    }
     scene.add(this.terrain);
 
     // Anel de horizonte distante para nunca mostrar borda do terreno em grandes altitudes
@@ -1074,18 +1819,23 @@ const Surface = {
         uniforms: {
           time: { value: 0 }, kind: { value: kindNum },
           baseCol: { value: new T.Color(...baseC) },
-          deepCol: { value: new T.Color(...deepC) },
+          // mesma cor de fundo da água dos anéis (em sRGB: a cena converte os uniformes para linear)
+          deepCol: { value: liq.kind === 'water' ? (this.ensureGroundU(), new T.Color(...this.deepSRGB.map(v => v / 255))) : new T.Color(...deepC) },
           sunDir: { value: this.sunDir },
           sunCol: { value: new T.Color(...sky.sun) },
           fogColor: { value: scene.fog.color },
           fogNear: { value: scene.fog.near },
           fogFar: { value: scene.fog.far },
+          uQc: this.curveU.uQc, uRc: this.curveU.uRc,
+          liqC: { value: new T.Vector2() }, liqHalf: { value: SURF_SIZE / 2 }, skyCol: this.ensureGroundU().uSky,
+          uDepth: { value: this.depthTex(null) }, uDepthC: { value: new T.Vector2() }, uDepthSize: { value: SURF_SIZE },
         },
         vertexShader: LIQUID_VERT, fragmentShader: LIQUID_FRAG,
-        transparent: liq.kind !== 'lava',
+        transparent: true,
       });
       this.liquid = new T.Mesh(g, this.liqMat);
       this.liquid.frustumCulled = false;
+      this.liquid.renderOrder = 1; // sempre antes da camada de nuvens
       scene.add(this.liquid);
     }
 
@@ -1106,21 +1856,33 @@ const Surface = {
       this.inst[key] = im;
     };
     {
-      const g = new T.IcosahedronGeometry(1, 1);
+      // pedra: esfera mais fina deformada em três escalas, achatada e com faces de quebra (não um poliedro de 80 faces)
+      const g = new T.IcosahedronGeometry(1, 3);
       const pa = g.attributes.position, N = makeNoise(p.seed + 5);
       for (let i = 0; i < pa.count; i++) {
         const x = pa.getX(i), y = pa.getY(i), z = pa.getZ(i);
-        const k = 0.74 + N.noise3(x * 1.8 + 3, y * 1.8, z * 1.8) * 0.52;
-        pa.setXYZ(i, x * k, y * k, z * k);
+        let k = 0.72 + N.noise3(x * 1.3 + 3, y * 1.3, z * 1.3) * 0.5 + (N.noise3(x * 3.7, y * 3.7 + 9, z * 3.7) - 0.5) * 0.22 + (N.noise3(x * 9, y * 9, z * 9 + 4) - 0.5) * 0.06;
+        // faces de quebra: planos que cortam a pedra
+        const cut = Math.max(0, x * 0.6 + y * 0.5 - 0.55) + Math.max(0, -z * 0.7 + y * 0.3 - 0.6);
+        k -= cut * 0.6;
+        pa.setXYZ(i, x * k, Math.max(y * k * 0.72, -0.35), z * k);
       }
       g.computeVertexNormals();
-      addInst('rock', g, new T.MeshStandardMaterial({ color: 0xffffff, flatShading: true, roughness: 0.9 }), 1100, true);
+      addInst('rock', g, new T.MeshStandardMaterial({ color: 0xffffff, roughness: 0.92 }), 1100, true);
     }
     if (P.tree) {
       const tg2 = new T.CylinderGeometry(0.18, 0.36, 1, 7);
       tg2.translate(0, 0.5, 0);
       addInst('trunk', tg2, new T.MeshStandardMaterial({ color: 0x4d3626, flatShading: true, roughness: 0.9 }), 1100, false);
-      addInst('crown', new T.IcosahedronGeometry(1, 1), new T.MeshStandardMaterial({ color: 0xffffff, flatShading: true, roughness: 0.8 }), 1600, true);
+      // copa: bolhas de folhagem (esfera deformada em duas escalas), sombreado liso
+      const cg = new T.IcosahedronGeometry(1, 2), ca = cg.attributes.position, CN = makeNoise(p.seed + 23);
+      for (let i = 0; i < ca.count; i++) {
+        const x = ca.getX(i), y = ca.getY(i), z = ca.getZ(i);
+        const k = 0.82 + (CN.noise3(x * 2.2 + 1, y * 2.2, z * 2.2) - 0.5) * 0.45 + (CN.noise3(x * 6, y * 6 + 3, z * 6) - 0.5) * 0.12;
+        ca.setXYZ(i, x * k, y * k * (y < 0 ? 0.7 : 1), z * k);
+      }
+      cg.computeVertexNormals();
+      addInst('crown', cg, new T.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85 }), 1600, true);
       this.treePal = p.typeKey === 'exuberante'
         ? [[36, 118, 52], [62, 152, 56], [28, 96, 68], [72, 162, 96], [38, 134, 118]]
         : [[58, 134, 72], [82, 154, 62], [48, 115, 92]];
@@ -1143,9 +1905,18 @@ const Surface = {
       addInst('spire', g, new T.MeshStandardMaterial({ color: 0xd4ebff, flatShading: true, roughness: 0.25, metalness: 0.15 }), 450, false);
     }
     if (P.pillar) {
-      const g = new T.CylinderGeometry(0.75, 1.05, 1, 7);
+      // pilar de rocha erodido: camadas que avançam e recuam, topo irregular
+      const g = new T.CylinderGeometry(0.75, 1.05, 1, 14, 10);
       g.translate(0, 0.5, 0);
-      addInst('pillar', g, new T.MeshStandardMaterial({ color: 0xffffff, flatShading: true, roughness: 0.92 }), 300, true);
+      const pa = g.attributes.position, N = makeNoise(p.seed + 11);
+      for (let i = 0; i < pa.count; i++) {
+        const x = pa.getX(i), y = pa.getY(i), z = pa.getZ(i), a = Math.atan2(z, x);
+        const layer = Math.sin(y * 22 + N.noise3(a, y * 3, 1) * 3) * 0.06;
+        const k = 1 + layer + (N.noise3(Math.cos(a) * 2, y * 4, Math.sin(a) * 2) - 0.5) * 0.35;
+        pa.setXYZ(i, x * k, y > 0.99 ? 1 - N.noise3(x * 3, 2, z * 3) * 0.12 : y, z * k);
+      }
+      g.computeVertexNormals();
+      addInst('pillar', g, new T.MeshStandardMaterial({ color: 0xffffff, roughness: 0.92 }), 300, true);
     }
     if (P.vent) {
       const g = new T.ConeGeometry(1, 1, 8);
@@ -1158,18 +1929,12 @@ const Surface = {
 
     // Nave Andorinha em voo atmosférico / pousada
     const shipG = (this.ship = new T.Group());
-    const body = R3.shipInner.clone();
-    body.position.set(0, 1.9, 0);
-    body.rotation.set(0, 0, 0);
-    body.scale.setScalar(0.55);
+    const body = Flight.buildShip().root;
+    body.position.set(0, FL.CLEAR, 0);
     this.rearFlames = [];
-    body.traverse(o => {
-      o.visible = !(o.material === R3.flameMat || o.isSprite);
-      if (o.material === R3.flameMat) this.rearFlames.push(o);
-    });
     shipG.add(body);
     this.shipBody = body;
-    const own = new T.Group();
+    const own = (this.own = new T.Group());
     this.gear = new T.Group();
     own.add(this.gear);
     const legMat = new T.MeshStandardMaterial({ color: 0x3a4560, metalness: 0.5, roughness: 0.5 });
@@ -1218,8 +1983,12 @@ const Surface = {
     if (s.fauna.length) this.buildFauna(s);
     if (s.fliers.length) this.buildFliers(s);
     this.buildWeather(p, d);
-    if (hasClouds(p) || d.pressure >= 0.6) this.buildClouds(s, rng);
     this.buildSparks();
+    // Tudo o que é da região de pouso fica num grupo que só aparece com a superfície presa ao globo
+    this.groundG = new T.Group();
+    for (const o of scene.children.filter(o => !o.isLight && o !== shipG && o !== sunLight.target && o !== this.spk && o !== this.skyDome)) this.groundG.add(o);
+    scene.add(this.groundG);
+    this.groundOn = true;
   },
 
   buildAstronaut() {
@@ -1587,7 +2356,7 @@ const Surface = {
 
   applySky() {
     const s = G.surface;
-    if (!s || !this.skyMat) return;
+    if (!s || !this.skyMat || !this.scene.fog) return;
     const k = clamp((s.shipZ - SKY_T0) / (SKY_T1 - SKY_T0), 0, 1);
     if (k === this.skyK) return;
     this.skyK = k;
@@ -1673,11 +2442,13 @@ const Surface = {
   // ---- Simulação ----
   update(dt) {
     const s = G.surface;
+    if (s.exiting) return; // saindo para o espaço: congela até a dissolução
     s.t += dt;
     G.warpFx = Math.max(0, G.warpFx - dt);
     G.flash = Math.max(0, G.flash - dt);
     G.veil = Math.max(0, G.veil - dt * 1.15);
-    this.pumpTerrain();
+    // orçamento de CPU por quadro para gerar terreno (menor em qualidades mais leves)
+    if (Globe.locked) { const hi = Quality.level >= 2; this.pumpTerrain(hi ? 3 : 2); this.pumpRings(hi ? 2 : 1.2); }
     this.updateFauna(dt);
     this.updateFliers(dt);
     this.updateVents(dt);
@@ -1691,10 +2462,10 @@ const Surface = {
       s.pitchOv = Math.abs(s.pitchOv) < 0.02 ? 0 : s.pitchOv * Math.exp(-dt * 5);
     }
 
-    if (s.phase === 'entry') { this.updateEntry(dt); this.applySky(); return; }
-    if (s.phase === 'flight') { this.updateFlight(dt); this.applySky(); return; }
-    if (s.phase === 'descent' || s.phase === 'liftoff') { this.updateGear(dt); this.applySky(); return; }
-    if (s.phase === 'takeoff') { this.updateTakeoff(dt); this.applySky(); return; }
+    if (s.phase === 'flight') { s.flightT += dt; Flight.update(dt); return; }
+    if (s.phase === 'descent' || s.phase === 'liftoff') { this.updateGear(dt); return; }
+    if (s.phase === 'elevator') { this.updateElevator(dt); return; }
+    if (s.phase === 'catapult') { this.updateCatapult(dt); return; }
 
     const inp = G.input, d = s.d;
     const lv = this.level, liq = this.spec.liquid;
@@ -2028,6 +2799,7 @@ const Surface = {
       if (s.shipZ - g > 22) {
         s.phase = 'flight';
         s.flightT = 0;
+        Flight.fromGround(s);
         this.setTouchLabels('flight');
       }
     }
@@ -2098,22 +2870,23 @@ const Surface = {
   prompt(touch) {
     const s = G.surface;
     if (!s) return null;
-    if (s.phase === 'entry') return 'Reentrada atmosférica — a Andorinha está no controle';
     if (s.phase === 'flight') {
-      const agl = this.shipAgl();
-      if (agl > CEILING - 80) return 'Continue subindo para deixar a atmosfera';
-      if (agl <= LAND_ALT) {
-        if (s.shipSpeed > LAND_SPEED) return 'Reduza a velocidade para pousar';
+      const agl = s.agl ?? 1e9;
+      if (agl <= LAND_ALT && Globe.locked) {
+        if (s.shipSpeed > LAND_SPEED) return 'Reduza a velocidade para pousar (solte o empuxo: o assistente paira)';
         const why = this.landSpot(s.shipX, s.shipY);
-        return why ? LAND_WHY[why] : `${touch ? '<kbd>Pousar</kbd>' : '<kbd>F</kbd>'} Pousar aqui`;
+        return why ? LAND_WHY[why] : `${touch ? '<kbd>Pousar</kbd>' : '<kbd>F</kbd>'} Pousar aqui · ou desça devagar até tocar o solo`;
       }
-      if (s.flightT < 12) {
+      if (s.flightT < 14) {
         return touch
-          ? `Arraste para pilotar · <kbd>Subir</kbd> <kbd>Descer</kbd> · pouse abaixo de ${LAND_ALT} m`
-          : `<kbd>W</kbd> <kbd>A</kbd> <kbd>D</kbd> pilotar · <kbd>Espaço</kbd> sobe · <kbd>Q</kbd> desce · pouse abaixo de ${LAND_ALT} m`;
+          ? 'Manche: arfagem e rolagem · <kbd>Turbo</kbd> empuxo · <kbd>Subir</kbd> <kbd>Descer</kbd> VTOL'
+          : 'Clique para usar o mouse · <kbd>W</kbd> empuxo · <kbd>S</kbd> freio · <kbd>A</kbd> <kbd>D</kbd> rolagem · setas · <kbd>Espaço</kbd>/<kbd>Q</kbd> VTOL · <kbd>X</kbd> assistente';
       }
       return null;
     }
+    if (s.phase === 'elevator') return s.elevDir < 0 ? 'Descendo pelo cabo do elevador… segure <kbd>W</kbd> para acelerar a cabine' : 'Subindo pelo cabo do elevador… segure <kbd>W</kbd> para acelerar a cabine';
+    if (s.phase === 'catapult') return `Catapulta eletromagnética: ${fmtInt(s.catV || 0)} m/s`;
+    if (s.phase === 'walk' && this.atBase && dist(s.x, s.y, 0, -16) < 24) return `${touch ? '<kbd>Nave</kbd>' : '<kbd>F</kbd>'} Cabine do elevador${s.p.civ >= 3 ? ' e catapulta' : ''}`;
     if (s.phase !== 'walk') return null;
     if (s.hazard) return s.hazard;
     if (s.missionPod && !s.missionPod.done && dist(s.x, s.y, s.missionPod.x, s.missionPod.y) < 4.5) {
@@ -2196,16 +2969,56 @@ const Surface = {
     const s = G.surface;
     if (!s || !this.scene) return;
     const cam = this.camera;
-    const flying = s.phase === 'flight' || s.phase === 'takeoff' || s.phase === 'entry';
-    this.ship.position.set(s.shipX, s.shipZ, s.shipY);
-    this.ship.rotation.y = -s.shipA;
-    this.shipBody.rotation.x = s.shipBank;
-    this.shipBody.rotation.z = s.pitchOv || clamp(s.shipVh * 0.012, -0.25, 0.25);
-    this.ship.visible = !(flying && this.view === 'first');
-    this.gear.visible = !flying;
+    const flying = s.phase === 'flight';
+    const M = Flight.model;
+    if (!flying) {
+      const walking0 = s.phase === 'walk';
+      if (s.phase !== 'elevator' && s.phase !== 'catapult') Globe.locked = true;
+      Globe.frameAt(walking0 ? s.x : s.shipX, walking0 ? s.y : s.shipY);
+      this.ship.position.set(s.shipX, s.shipZ, s.shipY);
+      this.ship.rotation.set(0, -s.shipA, 0);
+      this.shipBody.position.set(0, FL.CLEAR, 0);
+      this.shipBody.rotation.set(s.shipBank, 0, s.pitchOv || clamp(s.shipVh * 0.012, -0.25, 0.25));
+      this.own.position.y = 0;
+      this.ship.visible = true;
+      this.gear.visible = true;
+      M.plumeMat.uniforms.power.value = 0;
+      for (let i = 1; i < M.plumes.length; i += 2) M.plumes[i].material.opacity = 0;
+      for (const vg of M.vtolGlows) vg.material.opacity = walking0 ? 0 : 0.75;
+      M.plasmaG.visible = false;
+      M.plasmaLight.intensity = 0;
+      M.fx.position.set(s.shipX, s.shipZ + FL.CLEAR, s.shipY);
+      M.fx.quaternion.copy(this.ship.quaternion);
+    } else {
+      this.own.position.y = -FL.CLEAR;
+      this.gear.visible = !!s.gearOut;
+      Flight.place(s, cam, dt, realTime);
+    }
+    Globe.dirToDisplay(Globe.sunPF, Globe.sunD);
+    this.sunDir.copy(Globe.sunD);
+    if (this.tether) {
+      const foot = this.v.copy(this.elevNT).multiplyScalar(PR + (this.atBase ? this.baseH ?? 0 : 0));
+      Globe.toDisplay(foot, this.tether.position);
+      this.tether.quaternion.setFromUnitVectors(this.v2.set(0, 1, 0), Globe.dirToDisplay(this.elevNT, this.v));
+      // na subida e na descida a nave vai presa na cabine; a cabine da base some enquanto isso
+      const riding = s.phase === 'elevator';
+      if (this.rideClimber) {
+        this.rideClimber.visible = riding;
+        if (riding) {
+          const at = this.v.copy(this.elevNT).multiplyScalar(PR + s.elevH - 14);
+          Globe.toDisplay(at, this.rideClimber.position);
+          this.rideClimber.quaternion.copy(this.tether.quaternion);
+        }
+      }
+      if (this.baseClimber) this.baseClimber.visible = !riding;
+      for (const m of this.elevBeacons) if (m) m.uniforms.time.value = realTime;
+    }
+    if (this.cityNight) this.cityNight.value = clamp(1 - (this.dayK ?? 1) * 1.6, 0, 1);
+    if (this.termNight) this.termNight.value = clamp(1 - (this.dayK ?? 1) * 1.6, 0, 1);
+    this.setGround(Globe.locked);
 
     const retro = s.phase === 'entry' && s.entry && !s.entry.atmo;
-    const lift = s.phase === 'descent' || s.phase === 'liftoff' || s.phase === 'takeoff' || retro || (s.phase === 'flight' && s.shipSpeed < 15);
+    const lift = s.phase === 'descent' || s.phase === 'liftoff' || s.phase === 'takeoff' || retro;
     this.jet.visible = this.jetGlow.visible = lift;
     if (lift) {
       this.jet.scale.set(1.3, 4 + Math.random() * 2.5 + (s.phase === 'takeoff' ? s.t * 2 : 0), 1.3);
@@ -2270,53 +3083,64 @@ const Surface = {
       this.sunLight.position.set(fx + this.sunDir.x * 110, fh + this.sunDir.y * 110, fz + this.sunDir.z * 110);
     }
 
-    // Câmera
-    if (!walking && this.view === 'first' && flying) {
-      const lp = s.pitch - 0.06;
-      cam.position.set(s.shipX + Math.cos(s.shipA) * 4, s.shipZ + 2.6, s.shipY + Math.sin(s.shipA) * 4);
-      this.v.set(cam.position.x + Math.cos(s.camYaw) * Math.cos(lp), cam.position.y - Math.sin(lp), cam.position.z + Math.sin(s.camYaw) * Math.cos(lp));
-      cam.lookAt(this.v);
-    } else if (!walking) {
-      const D = 16.8 / G.cam.targetZoom, el = s.pitch;
-      const th = s.shipZ + 2.5;
-      cam.position.set(s.shipX - Math.cos(s.camYaw) * D * Math.cos(el), th + D * Math.sin(el), s.shipY - Math.sin(s.camYaw) * D * Math.cos(el));
-      cam.position.y = Math.max(cam.position.y, this.groundAt(cam.position.x, cam.position.z) + 2);
-      cam.lookAt(s.shipX, th, s.shipY);
-    } else if (this.view === 'first') {
-      const lp = s.pitch - 0.3;
-      cam.position.set(s.x, s.h + 1.65, s.y);
-      this.v.set(s.x + Math.cos(s.camYaw) * Math.cos(lp), s.h + 1.65 - Math.sin(lp), s.y + Math.sin(s.camYaw) * Math.cos(lp));
-      cam.lookAt(this.v);
-    } else {
-      const D = 5.2 / G.cam.targetZoom, el = s.pitch;
-      const tx = s.x, ty = s.y, th = s.h + 1.5;
-      cam.position.set(tx - Math.cos(s.camYaw) * D * Math.cos(el), th + D * Math.sin(el), ty - Math.sin(s.camYaw) * D * Math.cos(el));
-      const floor = this.groundAt(cam.position.x, cam.position.z) + 0.6;
-      if (cam.position.y < floor) cam.position.y = floor;
-      const sdx = cam.position.x - s.shipX, sdy = cam.position.z - s.shipY, sd = Math.hypot(sdx, sdy);
-      if (sd < 8 && cam.position.y < this.groundAt(s.shipX, s.shipY) + 5) {
-        const k = 8 / Math.max(sd, 0.01);
-        cam.position.x = s.shipX + sdx * k;
-        cam.position.z = s.shipY + sdy * k;
+    if (!flying) {
+      // Câmera
+      if (!walking && this.view === 'first' && flying) {
+        const lp = s.pitch - 0.06;
+        cam.position.set(s.shipX + Math.cos(s.shipA) * 4, s.shipZ + 2.6, s.shipY + Math.sin(s.shipA) * 4);
+        this.v.set(cam.position.x + Math.cos(s.camYaw) * Math.cos(lp), cam.position.y - Math.sin(lp), cam.position.z + Math.sin(s.camYaw) * Math.cos(lp));
+        cam.lookAt(this.v);
+      } else if (!walking) {
+        const D = 16.8 / G.cam.targetZoom, el = s.pitch;
+        const th = s.shipZ + 2.5;
+        cam.position.set(s.shipX - Math.cos(s.camYaw) * D * Math.cos(el), th + D * Math.sin(el), s.shipY - Math.sin(s.camYaw) * D * Math.cos(el));
+        cam.position.y = Math.max(cam.position.y, this.groundAt(cam.position.x, cam.position.z) + 2);
+        cam.lookAt(s.shipX, th, s.shipY);
+      } else if (this.view === 'first') {
+        const lp = s.pitch - 0.3;
+        cam.position.set(s.x, s.h + 1.65, s.y);
+        this.v.set(s.x + Math.cos(s.camYaw) * Math.cos(lp), s.h + 1.65 - Math.sin(lp), s.y + Math.sin(s.camYaw) * Math.cos(lp));
+        cam.lookAt(this.v);
+      } else {
+        const D = 5.2 / G.cam.targetZoom, el = s.pitch;
+        const tx = s.x, ty = s.y, th = s.h + 1.5;
+        cam.position.set(tx - Math.cos(s.camYaw) * D * Math.cos(el), th + D * Math.sin(el), ty - Math.sin(s.camYaw) * D * Math.cos(el));
+        const floor = this.groundAt(cam.position.x, cam.position.z) + 0.6;
+        if (cam.position.y < floor) cam.position.y = floor;
+        const sdx = cam.position.x - s.shipX, sdy = cam.position.z - s.shipY, sd = Math.hypot(sdx, sdy);
+        if (sd < 8 && cam.position.y < this.groundAt(s.shipX, s.shipY) + 5) {
+          const k = 8 / Math.max(sd, 0.01);
+          cam.position.x = s.shipX + sdx * k;
+          cam.position.z = s.shipY + sdy * k;
+        }
+        cam.lookAt(tx, th, ty);
       }
-      cam.lookAt(tx, th, ty);
-    }
 
-    if (s.shake > 0.01) {
-      cam.rotation.x += (Math.random() - 0.5) * s.shake * 0.004;
-      cam.rotation.y += (Math.random() - 0.5) * s.shake * 0.004;
-      cam.rotation.z += (Math.random() - 0.5) * s.shake * 0.002;
+      if (s.shake > 0.01) {
+        cam.rotation.x += (Math.random() - 0.5) * s.shake * 0.004;
+        cam.rotation.y += (Math.random() - 0.5) * s.shake * 0.004;
+        cam.rotation.z += (Math.random() - 0.5) * s.shake * 0.002;
+      }
+      this.setFov(lerp(cam.fov, 62 + (s.fovK || 0) * 13, 1 - Math.exp(-dt * 4)));
     }
-    this.setFov(lerp(cam.fov, 62 + (s.fovK || 0) * 13, 1 - Math.exp(-dt * 4)));
     this.updateSparks(dt);
 
     this.skyDome.position.copy(cam.position);
     this.skyBodies.position.copy(cam.position);
     this.skyMat.uniforms.time.value = realTime;
-    if (this.auroraMat) this.auroraMat.uniforms.time.value = realTime;
+    if (this.auroraMat) {
+      this.auroraMat.uniforms.time.value = realTime;
+      // aurora só à noite e perto do solo
+      const night = clamp((0.35 - (this.dayK ?? 1)) / 0.3, 0, 1) * clamp((2500 - (s.agl ?? s.shipZ ?? 0)) / 1500, 0, 1);
+      this.auroraMat.uniforms.fade.value = night;
+    }
     this.wxMat.uniforms.time.value = realTime;
     this.wxMat.uniforms.center.value.copy(cam.position);
     if (this.liqMat) this.liqMat.uniforms.time.value = realTime;
+    {
+      const walking = s.phase === 'walk';
+      Flora.update(walking ? s.x : s.shipX, walking ? s.y : s.shipY, Globe.locked && (walking || (s.agl ?? 999) < 120), realTime);
+    }
 
     for (const m of s.samples) {
       if (m.got) continue;
@@ -2345,7 +3169,43 @@ const Surface = {
       this.ruinRing.position.y = this.spec.height(s.ruins.x, s.ruins.y) + 11.5 + Math.sin(realTime * 1.4) * 0.5;
     }
 
-    R3.renderer.render(this.scene, cam);
+    // Luz física: Sol atenuado pela atmosfera na posição da câmera, céu difuso e exposição
+    cam.near = flying ? clamp((s.agl ?? 100) * 0.002, 0.12, 4) : 0.1;
+    cam.far = 6.5e5;
+    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld();
+    const camPF = Globe.fromDisplay(cam.position, this.tmpP);
+    const Tr = Globe.sunTransmit(camPF, this.tmpT);
+    const camAlt = camPF.length() - PR;
+    const day = clamp((Tr.x + Tr.y + Tr.z) / 3, 0, 1);
+    this.dayK = day;
+    const SL = Globe.sunLin;
+    this.sunLight.color.setRGB(SL.r * Tr.x, SL.g * Tr.y, SL.b * Tr.z);
+    this.sunLight.intensity = p_sunI(s.p);
+    if (this.liqMat) this.liqMat.uniforms.sunCol.value.copy(this.sunLight.color).multiplyScalar(this.sunLight.intensity);
+    this.sunLight.castShadow = Quality.p.shadows;
+    const A = Globe.atmo;
+    const dens = A.density * Math.exp(-Math.max(camAlt, 0) / A.HR);
+    const bmax = Math.max(...A.betaR);
+    const skyK = 0.5 * clamp(dens, 0, 1.4) * smooth(clamp(day * 1.4 + 0.05, 0, 1)) + 0.015;
+    this.hemi.color.setRGB(A.betaR[0] / bmax, A.betaR[1] / bmax, A.betaR[2] / bmax).multiplyScalar(skyK);
+    this.hemi.groundColor.setRGB(0.2, 0.18, 0.16).multiplyScalar(day * 0.7 + 0.015);
+    if (this.groundU) this.groundU.uSky.value.copy(this.hemi.color).multiplyScalar(0.9);
+    this.hemi.intensity = 1;
+    this.curveU.uQc.value.set(Globe.qx, Globe.qy);
+    // o anel de perto continua por baixo da faixa de borda do ladrilho, onde o ladrilho se desfaz
+    let inner = this.tileReady ? { x: this.gcx, y: this.gcy, half: (SURF_SIZE / 2) * 0.7 } : null;
+    for (const L of this.rings || []) {
+      L.U.uInHalf.value = inner ? inner.half : 0;
+      if (inner) L.U.uIn.value.set(inner.x, inner.y);
+      if (L.ready) inner = { x: L.cx, y: L.cy, half: (L.size / 2) * 0.72 };
+    }
+    Globe.update(cam, realTime, Globe.locked ? inner : null);
+    // o olho se acostuma com a cor da estrela: sol amarelado não deixa o céu verde
+    const wb = s.p.star.type.blackhole ? null : (this.wb = Post.wbFor(Globe.sunLin, this.wb));
+    Post.render(this.scene, cam, Globe.atmoUniforms(), {
+      exposure: 1 + (1 - day) * 2.4, bloom: 0.32, heat: flying ? s.heat || 0 : 0, time: realTime, wb,
+    });
     this.drawOverlay(realTime);
   },
 
@@ -2410,7 +3270,8 @@ const Surface = {
       return { sx: (this.v2.x + 1) / 2 * W, sy: (1 - this.v2.y) / 2 * H, behind: this.v2.z > 1 };
     };
     const walking = s.phase === 'walk';
-    if (walking || s.phase === 'flight') {
+    if (s.phase === 'flight') Flight.drawHud(x, W, H, dpr, cam, time);
+    if (walking || (s.phase === 'flight' && Globe.locked)) {
       const fx = walking ? s.x : s.shipX, fy = walking ? s.y : s.shipY;
       x.textAlign = 'center';
       x.textBaseline = 'top';
@@ -2474,6 +3335,7 @@ const Surface = {
         }
       }
 
+      if (!walking && s.lz && !s.landed) marker(s.lz.x, this.groundAt(s.lz.x, s.lz.y) + 6, s.lz.y, `ZONA DE POUSO · ${fmtInt(dist(fx, fy, s.lz.x, s.lz.y))} M`, 'rgba(255,181,71,0.95)', true);
       if (s.ruins) marker(s.ruins.x, this.groundAt(s.ruins.x, s.ruins.y) + 22, s.ruins.y, `RUÍNAS · ${fmtInt(dist(fx, fy, s.ruins.x, s.ruins.y))} M`, 'rgba(180,140,255,0.75)', !walking);
       const ds = dist(s.x, s.y, s.shipX, s.shipY);
       if (walking && ds > 12) marker(s.shipX, this.groundAt(s.shipX, s.shipY) + 5, s.shipY, `ANDORINHA · ${fmtInt(ds)} M`, 'rgba(255,181,71,0.95)', true);
@@ -2493,6 +3355,10 @@ const Surface = {
       gr.addColorStop(0, 'rgba(255,120,40,0)');
       gr.addColorStop(1, `rgba(255,110,35,${a})`);
       x.fillStyle = gr;
+      x.fillRect(0, 0, W, H);
+    }
+    if (s.inCloud > 0.02) {
+      x.fillStyle = `rgba(228,236,248,${Math.min(0.88, s.inCloud * 0.95)})`;
       x.fillRect(0, 0, W, H);
     }
     if (s.cloudWipe > 0.01) {
@@ -2523,6 +3389,11 @@ const Surface = {
     }
   },
 };
+
+function p_sunI(p) {
+  const st = p.star.type;
+  return st.blackhole ? 1.3 : st.pulsar ? 2.2 : 3.1;
+}
 
 function hostileWorld(p, d) {
   return p.typeKey === 'toxico' || p.typeKey === 'vulcanico' || d.temp > 150 || d.temp < -150;

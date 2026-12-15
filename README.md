@@ -6,37 +6,101 @@ Não tem etapa de build obrigatória: é HTML, CSS e JavaScript puros. Os gráfi
 
 ## Como jogar
 
-Abra `index.html` no navegador (Chrome, Edge, Firefox ou Safari) com WebGL ativo. Funciona direto pelo `file://`, mas precisa de internet para baixar o Three.js e as fontes.
+O jogo é HTML, CSS e JavaScript puros, com gráficos 3D em [Three.js](https://threejs.org) r128 (carregado do CDN cdnjs). Precisa de internet para baixar o Three.js e as fontes.
 
-Se preferir um servidor local:
+O jeito recomendado é rodar o servidor local (só precisa do Node, sem instalar nada):
 
 ```sh
-python3 -m http.server 8000
+node server.mjs
 # depois abra http://localhost:8000
 ```
 
+Abrir o `index.html` direto pelo `file://` também funciona, mas sem o controle pelo celular.
+
+### Servidor (Cloudflare Workers)
+
+No ar, o jogo é servido por um Worker da Cloudflare (`wrangler.jsonc` na raiz, código em `worker/src`). O push na `main` publica em https://deriva-estelar.labv.app/. O Worker faz:
+
+- **pareamento do celular**: um Durable Object por sala;
+- **universo vivo**: um Durable Object por região (semente da partida + setor), com facções, mercado, humor, rancor e boatos, avançando a cada minuto enquanto há jogador por perto;
+- **jogador**: um Durable Object por jogador, com o save no servidor, a reputação e a memória que cada personagem tem dele;
+- **fala dos personagens**: Workers AI, com as frases escritas como reserva.
+
+Para testar o Worker no PC: `cd worker && npm install && npm run dev` (abre em `http://127.0.0.1:8787`, sem o Workers AI). Detalhes em [worker/README.md](worker/README.md).
+
+### Celular como controle
+
+Com o jogo aberto pelo `server.mjs`, aperte `G` (ou "Controle pelo celular" no título ou na pausa) e escaneie o QR code com o celular no mesmo Wi-Fi. O navegador do celular vira um controle com dois manches, botões (empuxo, laser, scan, turbo, freio, dobra, salto, alvo) e vibração.
+
 ### Controles
 
-| Teclado | Ação |
+| Teclado e mouse | Ação |
 | --- | --- |
-| `W` `A` `D` ou setas | Acelerar e girar |
-| `S` | Retrofoguetes (frear) |
-| `Shift` | Turbo (gasta mais deutério) |
-| `Espaço` | Laser de mineração (também fere drones) |
-| `E` segurado | Escanear planeta, estrela ou anomalia |
-| `F` | Atracar no posto ou pousar em planeta catalogado |
+| Mouse (clique na tela para capturar) ou setas | Arfagem e guinada |
+| `W` / `S` | Empuxo / freio (no espaço, `S` freia contra o movimento) |
+| `A` `D` | Rolagem |
+| `Shift` | Pós-combustor |
+| `Espaço` ou clique | Laser de mineração (no espaço) · subir (no planeta) |
+| `E` segurado | Escanear o alvo ou o objeto mais próximo |
+| `Tab` | Navegação: planetas, estações, elevadores e estrelas vizinhas com civilização; clique para ir |
+| `Z` | Liga ou desliga o piloto automático até o alvo |
+| `T` · segurar `Y` | Escolher alvo · alinhar com o alvo |
+| `V` | Motor de dobra dentro do sistema (acelera longe das massas e freia sozinho ao chegar) |
+| `B` | Salto entre estrelas (destino: clique num setor da carta estelar, ou o próximo monólito) |
+| `F` | Atracar na estação · pousar (no planeta, abaixo de 65 m) · embarcar |
+| `X` | Liga/desliga o assistente de voo |
 | `R` | Chamar reboque quando o combustível acaba |
-| `M` / `K` / `J` | Carta estelar / Missões da Guilda / Diário de bordo |
-| `T` | Alternar bússola entre Sinal do Farol e missões ativas |
-| `C` ou botão Vista | Alternar câmera orbital (norte para cima) e de perseguição |
-| Roda do mouse, `+` `−` | Zoom |
+| `M` / `K` / `J` | Carta estelar / Missões / Diário |
+| `C` | Câmera de perseguição ou da cabine |
+| Roda do mouse, `+` `−` | Distância da câmera |
+| `G` | Parear o celular como controle |
 | `Esc` / `N` | Pausa / Som |
 
-No voo dentro do planeta, `W` `A` `D` pilotam, `S` freia, `Shift` é o turbo, `Espaço` sobe, `Q` desce e `F` pousa no ponto em que você estiver (abaixo de 60 m, devagar e em terreno seco e plano). Subir acima de 380 m leva a nave de volta ao espaço.
+### Do espaço ao chão sem cortes
 
-Em solo, `W` `A` `S` `D` andam, `Shift` corre, `Espaço` pula (segure no ar em planetas para acionar o **Propulsor EVA Jetpack**), `E` segurado coleta amostras ou resgata sondas da Guilda, `F` perto da nave embarca ou interage com terminais, elevadores e NPCs na estação, `C` alterna entre terceira pessoa e visão pelo capacete, e arrastar o mouse gira a vista.
+Os planetas têm escala real (60 km de raio) e as órbitas ficam entre 0,8 e 4 UA. Para descer, aproxime-se de um planeta rochoso: abaixo de 45 km de altitude você entra no voo atmosférico, com atmosfera física (Rayleigh e Mie), nuvens, reentrada com plasma, aquecimento do casco e terreno até o horizonte. Abaixo de 65 m, `F` pousa (ou desça devagar até tocar o solo). Acima de 50 km, subindo, você volta ao espaço.
 
-Em celulares e tablets aparecem controles por toque: arraste no lado esquerdo para apontar e acelerar, e use os botões Scan, Laser, Freio, Turbo e Ação. Na câmera de perseguição, arrastar para cima significa "para a frente".
+O assistente de voo estabiliza a nave, nivela as asas, paira como um VTOL em baixa velocidade e tem anticolisão automática perto do solo.
+
+### Navegação e piloto automático
+
+`Tab` (ou o botão **Navegar**, também no celular) abre o computador de navegação. A lista mostra:
+
+- neste sistema: terminais de elevador espacial (▲), estações, planetas (com a civilização, quando há), monólitos e cinturões, com a distância;
+- outras estrelas até 20 anos-luz: primeiro as que têm elevador espacial, depois as mais próximas, com o custo do salto em deutério.
+
+Escolhido o destino, o piloto automático alinha a nave, sai da zona de massa, liga a dobra, contorna planetas no caminho, sai da dobra perto do destino e chega parado. Para outra estrela, ele se afasta das massas, salta e segue até o elevador (ou a estação) do sistema novo. Mexer no manche devolve o controle. No celular, com a lista aberta, **Alvo** desce pela lista e **Atracar** confirma.
+
+Ao entrar num sistema, o alvo já vem marcado (elevador, estação ou planeta com civilização) e planetas, estações e elevadores aparecem com nome e distância, com setas na borda da tela quando estão fora de vista.
+
+### Visual
+
+- **Céu profundo**: Via Láctea com bojo quente no centro, nuvens de estrelas, uma fenda de poeira escura e um grão de estrelas não resolvidas. O plano da galáxia é o mesmo em todo o universo, inclinado em relação a cada sistema; as nebulosas dos setores vizinhos aparecem na direção deles. O céu é desenhado uma vez por sistema (num cubemap HDR) e aparece também do chão, à noite e no alto.
+- **Estrelas**: superfície com granulação, manchas e borda escurecida, coroa com raios que mudam devagar e o brilho na lente (halo, raios, risco e reflexos) que some quando um planeta passa na frente. Perto da estrela o olho se adapta e dá para ver a superfície.
+- **Planetas**: mapas com o dobro da resolução e leitura deformada por ruído (costas e nuvens sem degraus), oceano escuro com o brilho do sol nas ondas, cidades à noite aglomeradas perto da costa e ligadas por estradas, e a sombra do planeta na atmosfera com penumbra.
+- **Elevador espacial**: cabo de quatro fitas com luzes de sinalização ao longo dos 160 km (de longe ele vira uma linha pontilhada até o chão), cabines que sobem e descem e um asteroide capturado como contrapeso.
+
+### Desempenho e áudio
+
+O jogo ajusta a qualidade sozinho: mede o tempo de cada quadro e varia a resolução (55% a 100%) e o nível de efeitos (Baixa, Média, Alta) para manter a fluidez. Em GPUs integradas ele começa em Média a 75%. Na pausa dá para fixar um nível; o botão mostra o nível, a resolução e os quadros por segundo. Com um painel aberto, o jogo desenha menos quadros para poupar a máquina.
+
+O áudio é todo sintetizado na hora (Web Audio, sem arquivos):
+
+- **Trilha adaptativa**: muda de clima no espaço, na dobra, em perigo, no voo atmosférico, em solo, na estação e no elevador.
+- **Efeitos**: rugido da reentrada, zumbido do motor de dobra, túnel do salto, cabo do elevador, catapulta, compressor e reverberação na mixagem.
+- **Computador de bordo**: uma voz (síntese de fala do navegador, em português) anuncia reentrada, dobra, salto, anticolisão, pouso, casco crítico e combustível baixo.
+
+Música e voz podem ser desligadas na pausa.
+
+### Civilizações
+
+Alguns planetas habitáveis têm civilizações (mais comuns perto de casa; o segundo planeta do sistema inicial, Colibri II, é a mais avançada):
+
+- **Colônia**: luzes de cidades no lado noturno.
+- **Elevador espacial**: um terminal orbital a 160 km de altitude, ligado por um cabo à base na superfície. Atraque no terminal (`F`) para descer pelo cabo (sem combustível e sem o calor da reentrada), abastecer barato ou usar o mercado e a oficina. Na base, `F` perto da cabine sobe de volta à órbita.
+- **Elevador e catapulta eletromagnética**: a base também tem um trilho de 20 km que lança a nave a 3 km/s e a 9 km de altitude, já rumo ao espaço. O impulso deixa o próximo salto entre estrelas pela metade do deutério.
+
+Em solo, `W` `A` `S` `D` andam, `Shift` corre, `Espaço` pula (segure no ar para o Propulsor EVA Jetpack), `E` segurado coleta amostras, `F` perto da nave embarca, `C` alterna terceira pessoa e capacete.
 
 ## O que tem no universo
 
@@ -77,6 +141,17 @@ js/deck.js        megaestação 3D: grande hangar com naves NPC pousando, corred
 js/game.js        estado, física, mineração, scanner e drones
 js/ui.js          HUD, radar, posto, diário, carta estelar e diálogos
 js/main.js        entrada (teclado, mouse e toque), título e laço principal
+js/post.js        pipeline HDR: atmosfera física, bloom, brilho do sol na lente e tonemapping
+js/skybox.js      céu profundo: Via Láctea, poeira e nebulosas num cubemap por sistema
+js/globe.js       planetas em escala real, nuvens, anéis e relevo a partir do mapa
+js/flight.js      voo 6DOF, reentrada, assistente, nave Andorinha Mk II e HUD de voo
+js/space3d.js     espaço 3D em escala real, motor de dobra, salto entre estrelas
+js/nav.js         computador de navegação e piloto automático
+js/remote.js      celular como controle (QR code e ponte WebSocket)
+js/quality.js     qualidade automática: resolução dinâmica e níveis de efeitos
+js/music.js       trilha adaptativa, mixagem, efeitos contínuos e voz de bordo
+server.mjs        servidor local + ponte do celular (sem dependências)
+controller.html   página de controle que abre no celular
 build.mjs         gera dist/deriva-estelar.html com tudo embutido
 ```
 

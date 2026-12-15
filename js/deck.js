@@ -118,6 +118,14 @@ const Deck = {
     Sfx.dock();
     Sfx.setWind(0.12);
     if (typeof Missions !== 'undefined') Missions.onDockStation(st);
+    // universo vivo: preços, boatos e o humor de cada um vêm do servidor (Cloudflare Workers)
+    Cloud.visit(st, s.npcs).then(r => {
+      if (!r || G.deck !== s) return;
+      const local = UI.makeRumors(st);
+      this.rumors = [...(r.rumors || []).slice(0, 3), ...local].slice(0, 5);
+      UI.rumors = this.rumors;
+      for (const n of s.npcs) n.srv = (r.npcs || []).find(x => x.name === n.name) || null;
+    });
     UI.toast(`Atracada no Grande Hangar de ${st.name}. Explore os corredores, 3 andares, biodomo, cantina e quadro de missões!`, 'ok');
   },
 
@@ -241,17 +249,69 @@ const Deck = {
     }
     buttons.push({ label: 'Até mais', primary: buttons.length === 0 });
 
+    // Conversa livre: o que o jogador perguntar vai para a mente do personagem (Workers AI)
+    npc.chat ||= [];
+    const chatHtml = `
+      <div class="npc-chat">
+        <div class="npc-log">${npc.chat.map(m => `<p class="${m.from === 'player' ? 'me' : 'lore'}">${m.from === 'player' ? '' : '“'}${escapeHtml(m.text)}${m.from === 'player' ? '' : '”'}</p>`).join('')}</div>
+        <form class="npc-form"><input class="npc-in" maxlength="200" autocomplete="off" placeholder="Pergunte algo a ${escapeHtml(npc.name.split(' ')[0])}…"><button class="btn" type="submit">Falar</button></form>
+      </div>`;
     UI.dialog({
       kicker: `${s.st.name} · ${npc.titleRole || npc.role.toUpperCase()}`,
       title: npc.name,
-      body: `<p class="lore">“${escapeHtml(line)}”</p>${rumor}${missionHtml}`,
+      body: `<p class="lore">“${escapeHtml(line)}”</p>${rumor}${missionHtml}${chatHtml}`,
       buttons,
     });
+    this.bindChat(npc, line, s.st);
     Sfx.click();
+  },
+
+  bindChat(npc, opener, st) {
+    const form = $('#dlg-body .npc-form'), input = $('#dlg-body .npc-in'), log = $('#dlg-body .npc-log');
+    if (!form) return;
+    if (!npc.chat.length) npc.chat.push({ from: 'npc', text: opener });
+    const knows = (this.rumors || []).slice(0, 2).join(' ');
+    const persona = Mind.persona(npc, `${st.name}, estação da Guilda dos Postos`, knows ? `Boatos que circulam: ${knows}` : '');
+    const add = (from, text) => {
+      const p = document.createElement('p');
+      p.className = from === 'player' ? 'me' : 'lore';
+      p.textContent = from === 'player' ? text : `“${text}”`;
+      log.appendChild(p);
+      log.scrollTop = log.scrollHeight;
+      return p;
+    };
+    form.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const text = input.value.trim();
+      if (!text || Mind.busy) return;
+      input.value = '';
+      add('player', text);
+      const turns = npc.chat.filter(m => m.from === 'player').length;
+      const wait = add('npc', '…');
+      wait.classList.add('muted');
+      let reply = turns < Mind.MAX_PER_TALK ? await Mind.say(persona, npc.chat, text, Cloud.talkContext(st, npc)) : null;
+      npc.chat.push({ from: 'player', text });
+      if (!reply) reply = turns < Mind.MAX_PER_TALK ? npc.lines[Math.floor(Math.random() * npc.lines.length)] : 'Chega de conversa por hoje. Tenho turno.';
+      npc.chat.push({ from: 'npc', text: reply });
+      wait.classList.remove('muted');
+      wait.textContent = `“${reply}”`;
+      Sfx.click();
+    });
+    setTimeout(() => input.focus(), 60);
   },
 
   finishDepart() {
     const s = G.deck, st = s.st, sh = G.S.ship;
+    if (Space3D.ready && Space3D.s) {
+      this.leave();
+      Space3D.active = true;
+      Flight.active = true;
+      Space3D.placeNear(st);
+      G.warpFx = 0.6;
+      UI.toast(`Desatracado de ${st.name}. Bom voo, Andorinha!`, 'info');
+      writeSave();
+      return;
+    }
     const a = Math.atan2(sh.y - st.y, sh.x - st.x);
     sh.x = st.x + Math.cos(a) * (st.r + 80);
     sh.y = st.y + Math.sin(a) * (st.r + 80);

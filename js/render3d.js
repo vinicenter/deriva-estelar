@@ -13,9 +13,10 @@ float vnoise(vec3 x) {
 }`;
 
 const WORLD_VERT = `
-varying vec2 vUv; varying vec3 vN; varying vec3 vP; varying vec3 vL;
+varying vec2 vUv; varying vec3 vN; varying vec3 vP; varying vec3 vL; varying vec3 vUp;
 void main() {
   vUv = uv; vL = position;
+  vUp = normalize(mat3(modelMatrix) * vec3(0.0, 1.0, 0.0));
   vec4 wp = modelMatrix * vec4(position, 1.0);
   vP = wp.xyz;
   vN = normalize(mat3(modelMatrix) * normal);
@@ -25,7 +26,7 @@ void main() {
 const PLANET_FRAG = `
 uniform sampler2D map; uniform float hasMap; uniform vec3 baseColor; uniform vec3 sunPos; uniform vec3 sunColor;
 uniform vec3 atmo; uniform float glow; uniform float cloud; uniform float icy; uniform float nightBio;
-varying vec2 vUv; varying vec3 vN; varying vec3 vP; varying vec3 vL;
+varying vec2 vUv; varying vec3 vN; varying vec3 vP; varying vec3 vL; varying vec3 vUp;
 void main() {
   vec3 n0 = normalize(vN);
   vec3 L = normalize(sunPos - vP);
@@ -49,8 +50,8 @@ void main() {
     vec2 dv = vec2(0.0, 1.0 / 256.0);
     float hC = tex.a;
     float hU = texture2D(map, vec2(fract(vUv.x + du.x), vUv.y)).a;
-    float hV = texture2D(map, clamp(vUv.y + dv.y, 0.002, 0.998)).a;
-    vec3 upAxis = normalize(mat3(modelMatrix) * vec3(0.0, 1.0, 0.0));
+    float hV = texture2D(map, vec2(vUv.x, clamp(vUv.y + dv.y, 0.002, 0.998))).a;
+    vec3 upAxis = normalize(vUp);
     vec3 T = normalize(cross(upAxis, n0) + vec3(1e-5));
     vec3 B = normalize(cross(n0, T));
     float bumpScale = icy > 0.5 ? 3.2 : 2.6;
@@ -332,7 +333,8 @@ const R3 = {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = window.innerWidth, h = window.innerHeight;
     this.dpr = dpr;
-    this.renderer.setPixelRatio(dpr);
+    // a cena 3D usa a resolução do sistema de qualidade (dinâmica); o painel 2D fica nítido
+    this.renderer.setPixelRatio(typeof Quality !== 'undefined' ? Quality.pixelRatio() : dpr);
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
@@ -1141,7 +1143,14 @@ const R3 = {
     } else if (this.camMode === 'chase' && G.S) {
       D *= 0.62; pitch = 0.39; yawTarget = G.S.ship.a;
     }
-    this.camYaw += angleDiff(this.camYaw, yawTarget) * (1 - Math.exp(-dt * 3));
+    // Transição para o globo: a câmera desce para trás da nave
+    const ov = G.transit && G.transit.cam;
+    if (ov && ov.k > 0) {
+      D = lerp(D, ov.D, ov.k);
+      pitch = lerp(pitch, ov.pitch, ov.k);
+      yawTarget = ov.yaw;
+    }
+    this.camYaw += angleDiff(this.camYaw, yawTarget) * (1 - Math.exp(-dt * (ov && ov.k > 0 ? 6 : 3)));
     let tx = cam.x, ty = cam.y;
     if (cam.shake > 0.1) {
       tx += (Math.random() - 0.5) * cam.shake * 2;
@@ -1151,7 +1160,8 @@ const R3 = {
     const fx = Math.cos(this.camYaw), fy = Math.sin(this.camYaw);
     const c = this.camera;
     c.position.set(tx - fx * D * Math.cos(pitch), D * Math.sin(pitch), ty - fy * D * Math.cos(pitch));
-    c.lookAt(tx, 0, ty);
+    if (ov && ov.k > 0) c.lookAt(tx + fx * D * 0.9 * ov.k, D * 0.12 * ov.k, ty + fy * D * 0.9 * ov.k);
+    else c.lookAt(tx, 0, ty);
     c.near = Math.max(4, D * 0.03);
     c.far = D + 34000;
     c.updateProjectionMatrix();
@@ -1700,6 +1710,8 @@ const R3 = {
     x.setTransform(1, 0, 0, 1, 0, 0);
     x.clearRect(0, 0, W, H);
     if (!G.S || !G.world) return;
+    // Durante o mergulho para o globo, a vista fica limpa (sem rótulos do mapa)
+    if (G.transit && G.transit.cam && G.transit.cam.k > 0.15) return;
     const onScreen = p => !p.behind && p.sx > -100 && p.sx < W + 100 && p.sy > -100 && p.sy < H + 100;
 
     // Rótulos
