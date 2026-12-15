@@ -1,0 +1,12 @@
+# Só o jogo vai para o ar: código de servidor, ferramentas e documentos ficam de fora
+.git
+.claude
+.wrangler
+.gitignore
+.assetsignore
+wrangler.jsonc
+node_modules
+worker
+server.mjs
+build.mjs
+*.md

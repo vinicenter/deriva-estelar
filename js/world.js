@@ -171,6 +171,23 @@ class World {
           moons,
           x: 0, y: 0,
         };
+        // Civilização (gerador separado: não altera o resto do universo nem saves antigos)
+        {
+          const cr = makeRng(hash32(this.seed, sx, sy, 900 + i));
+          const habitable = ['oceanico', 'exuberante', 'desertico', 'gelado', 'rochoso'].includes(typeKey);
+          let civ = 0;
+          if (isHome && typeKey === 'oceanico') civ = 3;
+          else if (habitable && !st.blackhole) {
+            const ch = 0.3 * Math.exp(-dHome / 8);
+            const roll = cr.next();
+            civ = roll < ch * 0.25 ? 3 : roll < ch * 0.6 ? 2 : roll < ch ? 1 : 0;
+          }
+          if (civ) {
+            p.civ = civ;
+            const kinds = ['Colônia', 'Confederação', 'Hegemonia'];
+            p.civName = `${kinds[civ - 1]} de ${genName(cr)}`;
+          }
+        }
         sec.planets.push(p);
         orbit += isHome ? 400 : (typeKey === 'gasoso' ? 560 : 420) + rng.range(0, 200);
       }
@@ -418,6 +435,8 @@ function describeShip(t) {
 }
 
 // ---- Descrições científicas ----
+const CIV_LABEL = ['', 'colônia com espaçoporto', 'elevador espacial', 'elevador espacial e catapulta eletromagnética'];
+
 function describePlanet(p) {
   const rng = makeRng(hash32(p.seed, 31337));
   const t = p.type;
@@ -432,6 +451,9 @@ function describePlanet(p) {
   const parts = [rng.pick(TYPE_OPENINGS[p.typeKey]), rng.pick(PLANET_FEATURES)];
   if (life !== 'none') parts.push(rng.pick(LIFE_TEXT[life]));
   if (p.rings) parts.push('Um sistema de anéis de gelo e poeira circunda o equador.');
+  if (p.civ >= 3) parts.push('Uma civilização avançada mantém aqui um elevador espacial e uma catapulta eletromagnética que lança naves direto para a órbita.');
+  else if (p.civ === 2) parts.push('Um elevador espacial liga a superfície a um terminal em órbita: subir e descer custa quase nada.');
+  else if (p.civ === 1) parts.push('Luzes de uma colônia pontilham o lado noturno.');
 
   return {
     life,
@@ -446,6 +468,7 @@ function describePlanet(p) {
       ['Atmosfera', atm],
       ['Pressão', p.typeKey === 'gasoso' ? 'Sem superfície' : `${fmtNum(pressure, 2)} atm`],
       ['Vida', LIFE[life].label],
+      ...(p.civ ? [['Civilização', `${p.civName} · ${CIV_LABEL[p.civ]}`]] : []),
       ['Órbita', `${fmtNum(p.orbitR / SECTOR * 4.2, 2)} UA`],
     ],
   };

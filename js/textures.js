@@ -198,7 +198,7 @@ const hasClouds = p => p.typeKey === 'oceanico' || p.typeKey === 'exuberante' ||
 // Mapa equirretangular de alta definição compatível com as UVs de THREE.SphereGeometry.
 function* planetMapJob(p) {
   const big = p.typeKey === 'gasoso';
-  const W = big ? 640 : 512, H = W / 2;
+  const W = big ? 1024 : 1024, H = W / 2;
   const c = makeCanvas(W, H);
   const ctx = c.getContext('2d');
   const img = ctx.createImageData(W, H);
@@ -213,13 +213,13 @@ function* planetMapJob(p) {
       const i = (py * W + px) * 4;
       d[i] = col[0]; d[i + 1] = col[1]; d[i + 2] = col[2]; d[i + 3] = col[3];
     }
-    if (py % 8 === 7) yield;
+    if (py % 4 === 3) yield;
   }
   ctx.putImageData(img, 0, 0);
 
   let clouds = null;
   if (hasClouds(p)) {
-    const CW = 384, CH = 192;
+    const CW = 768, CH = 384;
     clouds = makeCanvas(CW, CH);
     const cctx = clouds.getContext('2d');
     const cimg = cctx.createImageData(CW, CH);
@@ -241,7 +241,7 @@ function* planetMapJob(p) {
         const thresh = isTox ? 0.43 : isIce ? 0.58 : 0.5;
         cd[i + 3] = clamp((v - thresh) * (isTox ? 2.6 : 3.3), 0, isTox ? 0.78 : 0.92) * 255;
       }
-      if (py % 12 === 11) yield;
+      if (py % 6 === 5) yield;
     }
     cctx.putImageData(cimg, 0, 0);
   }
