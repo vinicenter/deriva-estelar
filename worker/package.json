@@ -1,0 +1,11 @@
+{
+  "name": "deriva-estelar-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev -c wrangler.local.jsonc --persist-to ../.wrangler/state"
+  },
+  "devDependencies": {
+    "wrangler": "^4.173.1"
+  }
+}

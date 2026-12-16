@@ -312,6 +312,7 @@ const Missions = {
     const newRank = guildRank(S.rep).title;
     if (S.trackedMission === m.id) S.trackedMission = S.missions[0]?.id || null;
     Sfx.missionOk();
+    Cloud.event(`O piloto da Andorinha cumpriu o contrato "${m.title}" para a Guilda.`, 'guilda');
     UI.toast(`Missão cumprida: ${m.title}! +${fmtInt(totalCr)} cr · +${m.rewardRep} Rep${note ? ` (${note})` : ''}`, 'ok');
     if (newRank !== prevRank) {
       UI.toast(`Promoção na Guilda: agora você é ${newRank}!`, 'ok');

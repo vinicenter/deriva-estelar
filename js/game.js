@@ -11,6 +11,7 @@ const G = {
   stats: null,
   cam: { x: 0, y: 0, zoom: 0.75, targetZoom: 0.75, shake: 0 },
   particles: [], bolts: [], pickups: [],
+  keys: new Set(),
   input: { thrust: false, left: false, right: false, brake: false, boost: false, laser: false, scan: false, down: false, stickAngle: null, stickMag: 0 },
   scan: { target: null, progress: 0 },
   laser: { on: false, x1: 0, y1: 0, x2: 0, y2: 0, hit: false },
@@ -79,7 +80,8 @@ function writeSave(quiet = true) {
   if (!G.S || G.mode !== 'play') return false;
   try {
     localStorage.setItem(SAVE_KEY, JSON.stringify(G.S));
-    if (!quiet) UI.toast('Progresso salvo neste navegador.', 'ok');
+    if (typeof Cloud !== 'undefined') Cloud.pushSave(G.S);
+    if (!quiet) UI.toast(Cloud.on ? 'Progresso salvo (neste aparelho e no servidor).' : 'Progresso salvo neste navegador.', 'ok');
     return true;
   } catch {
     if (!quiet) UI.toast('Não foi possível salvar: o navegador bloqueou o armazenamento.', 'bad');
@@ -124,6 +126,9 @@ function startGame(save, isNew) {
   markVisited();
   refreshObjective();
   UI.enterGame();
+  Space3D.start();
+  Story.reset();
+  Story.sync(isNew ? 'new_game' : 'sync');
   if (isNew) {
     UI.dialog({
       kicker: 'Expedição Colibri',
@@ -259,6 +264,11 @@ function rescue() {
   G.cam.x = S.ship.x; G.cam.y = S.ship.y;
   G.warpFx = 0.8;
   Sfx.dock();
+  if (Space3D.ready && Space3D.s) {
+    const [sx, sy] = G.world.sectorOf(st.star.x, st.star.y);
+    if (!Space3D.sec || Space3D.sec.sx !== sx || Space3D.sec.sy !== sy) Space3D.enterSystem(sx, sy);
+    Space3D.placeNear(st);
+  }
   UI.toast(`O reboque da Guilda trouxe você até ${st.name}. Taxa: ${fmtInt(fee)} créditos.`, 'info');
 }
 
@@ -282,7 +292,7 @@ function dock(st) {
 
 const canLand = p => p.typeKey !== 'gasoso';
 
-const TRANSIT_IN = 2.1;    // mergulho do espaço até a atmosfera
+const TRANSIT_IN = 2.8;    // aproximação em arco até o lado iluminado
 const TRANSIT_OUT = 1.7;   // afastamento de volta à vista orbital
 const TRANSIT_DOCK = 2.4;  // aproximação final até a doca do posto
 
@@ -294,17 +304,39 @@ function land(p) {
   G.scanning = false;
   Sfx.setScan(false, 0);
   writeSave();
-  const dx = p.x - sh.x, dy = p.y - sh.y, d = Math.hypot(dx, dy) || 1;
+  // A aproximação contorna o planeta até o lado iluminado (a até ~50° do ponto sob o Sol)
+  const aSun = Math.atan2(p.star.y - p.y, p.star.x - p.x);
+  const aShip = Math.atan2(sh.y - p.y, sh.x - p.x);
+  const aArr = aSun + clamp(angleDiff(aSun, aShip), -0.85, 0.85);
+  const x1 = p.x + Math.cos(aArr) * p.r * 2.1, y1 = p.y + Math.sin(aArr) * p.r * 2.1;
+  const dir = Math.atan2(p.y - y1, p.x - x1);
   G.veil = 0;
-  G.veilRgb = '220,238,255';
   G.transit = {
     kind: 'in', p, t: 0,
-    x0: sh.x, y0: sh.y, a0: sh.a,
-    x1: p.x - (dx / d) * p.r * 0.4, y1: p.y - (dy / d) * p.r * 0.4,
-    dir: Math.atan2(dy, dx), z0: G.cam.zoom,
+    x0: sh.x, y0: sh.y, a0: sh.a, x1, y1,
+    dir, z0: G.cam.zoom,
+    cam: { D: 170, pitch: 0.36, yaw: dir, k: 0 },
   };
-  Sfx.warp();
-  Sfx.setEngine(1, true);
+  Sfx.setEngine(0.8, false);
+}
+
+// Dados da chegada ao globo: de onde a nave vem, para onde vai e como o planeta está girado agora.
+function arrivalFor(p) {
+  const T = THREE, sh = G.S.ship;
+  let dx = sh.x - p.x, dy = sh.y - p.y;
+  const l = Math.hypot(dx, dy) || 1;
+  dx /= l; dy /= l;
+  const lat = ((p.seed % 17) - 8) * 0.02;
+  const dirPF = new T.Vector3(dx, lat, dy).normalize();
+  const tanPF = new T.Vector3(Math.cos(sh.a), 0, Math.sin(sh.a));
+  if (Math.abs(tanPF.dot(dirPF)) > 0.95) tanPF.set(-dy, 0, dx);
+  const sunPF = new T.Vector3(p.star.x - p.x, 0, p.star.y - p.y).normalize();
+  let globeQ = new T.Quaternion();
+  for (const it of R3.groups.values()) {
+    const pl = it.planets && it.planets.find(q => q.p === p);
+    if (pl) { pl.body.updateWorldMatrix(true, false); pl.body.getWorldQuaternion(globeQ); break; }
+  }
+  return { dirPF, tanPF, sunPF, globeQ };
 }
 
 // Mergulho controlado até o planeta ('in') e retorno à órbita ('out').
@@ -319,32 +351,33 @@ function updateTransit(dt) {
   const kCam = 1 - Math.exp(-dt * 5);
   if (tr.kind === 'in') {
     const p = tr.p;
-    sh.x = lerp(tr.x0, tr.x1, e);
-    sh.y = lerp(tr.y0, tr.y1, e);
+    // arco ao redor do planeta (nunca atravessa o corpo)
+    const a0 = Math.atan2(tr.y0 - p.y, tr.x0 - p.x), a1 = Math.atan2(tr.y1 - p.y, tr.x1 - p.x);
+    const r0 = Math.hypot(tr.x0 - p.x, tr.y0 - p.y), r1 = Math.hypot(tr.x1 - p.x, tr.y1 - p.y);
+    const ang = a0 + angleDiff(a0, a1) * e, rad = lerp(r0, r1, e);
+    sh.x = p.x + Math.cos(ang) * rad;
+    sh.y = p.y + Math.sin(ang) * rad;
+    tr.dir = Math.atan2(p.y - sh.y, p.x - sh.x);
     sh.a += angleDiff(sh.a, tr.dir) * (1 - Math.exp(-dt * 4));
     G.thrusting = u < 0.55;
     G.boosting = u < 0.35;
     G.cam.x = lerp(G.cam.x, sh.x + Math.cos(tr.dir) * 40, kCam);
     G.cam.y = lerp(G.cam.y, sh.y + Math.sin(tr.dir) * 40, kCam);
-    G.cam.zoom = lerp(tr.z0, 2.6, e);
-    // esteira incandescente na interface da atmosfera
-    const bx = sh.x - Math.cos(sh.a) * 12, by = sh.y - Math.sin(sh.a) * 12;
-    for (let i = 0; i < 3; i++) {
-      spark(bx, by, (Math.random() - 0.5) * 60 - Math.cos(sh.a) * 280,
-        (Math.random() - 0.5) * 60 - Math.sin(sh.a) * 280, 0.3, 2.5,
-        u > 0.55 ? '255,214,160' : '150,210,255');
-    }
-    G.cam.shake = 1 + e * 5;
-    Sfx.setEngine(0.8, u > 0.5);
-    if (u > 0.6) G.warpFx = Math.max(G.warpFx, ((u - 0.6) / 0.4) * 1.15);
-    // O véu do plasma fecha a tela inteira no quadro em que a câmera troca de cena
-    G.veil = smooth(clamp((u - 0.6) / 0.4, 0, 1));
-    if (u >= 1) {
-      G.transit = null;
-      G.thrusting = G.boosting = false;
-      G.cam.zoom = tr.z0;
-      sh.vx = sh.vy = 0;
-      Surface.enter(p);
+    // a câmera desce para trás da nave, olhando o planeta crescer à frente
+    tr.cam.k = smooth(clamp((u - 0.35) / 0.55, 0, 1));
+    tr.cam.yaw = sh.a;
+    G.cam.shake = 0;
+    Sfx.setEngine(0.7, false);
+    if (u >= 1 && !tr.done) {
+      tr.done = true;
+      const arr = arrivalFor(p);
+      Fade.request(() => {
+        G.transit = null;
+        G.thrusting = G.boosting = false;
+        G.cam.zoom = tr.z0;
+        sh.vx = sh.vy = 0;
+        Surface.enter(p, arr);
+      });
     }
   } else if (tr.kind === 'dock') {
     const st = tr.p;
@@ -379,9 +412,8 @@ function updateTransit(dt) {
     G.cam.x = lerp(G.cam.x, sh.x, kCam);
     G.cam.y = lerp(G.cam.y, sh.y, kCam);
     G.cam.zoom = lerp(tr.z0, G.cam.targetZoom, e);
-    G.cam.shake = 4 * (1 - u);
-    G.warpFx = Math.max(G.warpFx, (1 - u) * 0.9);
-    G.veil = Math.max(0, G.veil - dt * 1.15); // desvenda a vista orbital
+    if (tr.cam) { tr.cam.k = 1 - e; tr.cam.yaw = sh.a; }
+    G.veil = Math.max(0, G.veil - dt * 1.15);
     Sfx.setEngine(lerp(0.9, 0, u), false);
     if (u >= 1) {
       G.transit = null;
@@ -643,6 +675,7 @@ function update(dt) {
   if (G.transit) { updateTransit(dt); return; }
   if (G.surface) { Surface.update(dt); return; }
   if (G.deck) { Deck.update(dt); return; }
+  if (Space3D.active) { Space3D.update(dt); return; }
 
   S.time += dt;
   const st = G.stats;

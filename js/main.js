@@ -19,6 +19,10 @@ function zoomBy(f) {
 }
 
 function toggleCamera() {
+  if (Space3D.active) {
+    Flight.view = Flight.view === 'cockpit' ? 'chase' : 'cockpit';
+    return UI.toast(Flight.view === 'cockpit' ? 'Visão da cabine.' : 'Câmera atrás da nave.', 'info');
+  }
   if (G.surface) return Surface.toggleView();
   if (G.deck) return Deck.toggleView();
   R3.camMode = R3.camMode === 'orbit' ? 'chase' : 'orbit';
@@ -30,6 +34,7 @@ function act() {
   if (G.mode !== 'play' || G.modal || G.transit) return;
   if (G.surface) return Surface.act();
   if (G.deck) return Deck.act();
+  if (Space3D.active) return Space3D.act();
   if (G.canRescue) return rescue();
   const sp = Math.hypot(G.S.ship.vx, G.S.ship.vy);
   const st = G.nearStation;
@@ -61,6 +66,7 @@ function newGame() {
 }
 
 function showTitle() {
+  Space3D.stop();
   Surface.leave();
   Deck.leave();
   G.transit = null;
@@ -98,6 +104,7 @@ function showTitle() {
 function bindInput() {
   window.addEventListener('keydown', e => {
     Sfx.init();
+    G.keys.add(e.code);
     if (e.code === 'Escape') {
       if (G.modal) {
         if (!(G.modal === 'dialog' && G.mode === 'dead')) UI.closeModal();
@@ -105,10 +112,16 @@ function bindInput() {
       e.preventDefault();
       return;
     }
+    if (e.code === 'Tab') e.preventDefault();
     if (G.modal) {
+      if (Nav.isOpen && G.modal === 'dialog') {
+        if (e.code === 'ArrowDown' || e.code === 'ArrowUp') { Nav.move(e.code === 'ArrowDown' ? 1 : -1); e.preventDefault(); return; }
+        if (e.code === 'Tab') { UI.closeModal(); return; }
+      }
       if ((e.code === 'KeyM' && G.modal === 'map') || ((e.code === 'KeyJ' || e.code === 'KeyL' || e.code === 'KeyK') && G.modal === 'journal')) UI.closeModal();
       return;
     }
+    if (e.code === 'KeyG' && !e.repeat) { Remote.openDialog(); return; }
     if (G.mode !== 'play') return;
     const k = KEYMAP[e.code];
     if (k) {
@@ -122,20 +135,26 @@ function bindInput() {
       case 'KeyR': if (G.canRescue) rescue(); break;
       case 'KeyM': UI.openMap(); break;
       case 'KeyK': UI.openJournal('missions'); break;
-      case 'KeyT': if (!G.surface && !G.deck && typeof Missions !== 'undefined') Missions.cycleTrack(); break;
+      case 'KeyT': if (Space3D.active) Space3D.cycleTarget(); else if (!G.surface && !G.deck && typeof Missions !== 'undefined') Missions.cycleTrack(); break;
+      case 'KeyV': if (Space3D.active) Space3D.toggleWarp(); break;
+      case 'KeyB': if (Space3D.active) Space3D.startJump(); break;
+      case 'Tab': Nav.open(); break;
+      case 'KeyZ': Nav.toggle(); break;
       case 'KeyJ': case 'KeyL': UI.openJournal('all'); break;
       case 'KeyP': UI.openPause(); break;
       case 'KeyC': toggleCamera(); break;
+      case 'KeyX': if (G.surface) Flight.toggleAssist(); break;
       case 'KeyN': Sfx.setMuted(!Sfx.muted); UI.toast(Sfx.muted ? 'Som desligado.' : 'Som ligado.', 'info'); break;
       case 'Equal': case 'NumpadAdd': zoomBy(1.2); break;
       case 'Minus': case 'NumpadSubtract': zoomBy(0.83); break;
     }
   });
   window.addEventListener('keyup', e => {
+    G.keys.delete(e.code);
     const k = KEYMAP[e.code];
     if (k) G.input[k] = false;
   });
-  window.addEventListener('blur', resetInput);
+  window.addEventListener('blur', () => { resetInput(); G.keys.clear(); });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       resetInput();
@@ -173,6 +192,7 @@ function bindInput() {
     // direção na tela → direção no plano, considerando para onde a câmera olha
     G.input.stickAngle = mag > 0.18 ? Math.atan2(dy, dx) + R3.camYaw + Math.PI / 2 : null;
     G.input.stickMag = mag;
+    if (G.input.axes) { G.input.axes.lx = (dx * k) / 56; G.input.axes.ly = (dy * k) / 56; }
   });
   const endStick = e => {
     if (e.pointerId !== stickId) return;
@@ -180,6 +200,7 @@ function bindInput() {
     base.classList.remove('on');
     G.input.stickAngle = null;
     G.input.stickMag = 0;
+    if (G.input.axes) { G.input.axes.lx = 0; G.input.axes.ly = 0; }
   };
   zone.addEventListener('pointerup', endStick);
   zone.addEventListener('pointercancel', endStick);
@@ -225,6 +246,7 @@ function bindInput() {
     }
     newGame();
   });
+  $('#btn-phone').addEventListener('click', () => { Sfx.init(); Remote.openDialog(); });
   $('#btn-controls').addEventListener('click', () => {
     Sfx.init();
     UI.dialog({ kicker: 'Manual da Andorinha', title: 'Como pilotar', body: UI.controlsHtml() + `
@@ -239,11 +261,13 @@ function bindInput() {
 }
 
 let last = performance.now();
+let frameN = 0;
 function frame(now) {
   // Agenda o próximo quadro antes de tudo: um erro isolado não congela o jogo.
   requestAnimationFrame(frame);
-  const dt = Math.min(0.05, (now - last) / 1000);
-  last = now;
+  const dt = clamp((now - last) / 1000, 0, 0.05);
+  Quality.frame(now - last);
+  last = Math.max(last, now);
   if (G.mode === 'title') {
     G.cam.x += 26 * dt;
     G.cam.y += 9 * dt;
@@ -251,10 +275,17 @@ function frame(now) {
   } else {
     update(dt);
   }
-  Tex.pump();
+  Tex.pump(Quality.level >= 2 ? 5 : 3);
+  // Com um painel aberto o jogo está pausado: desenha 1 de cada 3 quadros (poupa GPU e bateria)
+  if (G.modal && G.modal !== 'map' && (frameN = (frameN + 1) % 3) !== 0) { UI.update(dt); return; }
   if (G.deck) Deck.render(dt, now / 1000);
   else if (G.surface) Surface.render(dt, now / 1000);
+  else if (Space3D.active) Space3D.render(dt, now / 1000);
   else R3.render(dt, now / 1000);
+  Fade.flush(canvas, $('#overlay'));
+  Audio2.update(dt);
+  Remote.update(dt);
+  Story.tick(dt);
   UI.update(dt);
   if (G.modal === 'map') UI.drawMap();
 }
@@ -270,8 +301,13 @@ function boot(data) {
       : 'Este navegador não conseguiu iniciar o WebGL, necessário para os gráficos 3D. Tente um navegador atualizado ou ative a aceleração de hardware.'}</p>`;
     return;
   }
+  Post.init(R3.renderer);
+  Quality.init();
+  Flight.bind(canvas);
   UI.init();
   bindInput();
+  Remote.init();
+  Cloud.init(); // servidor no Cloudflare Workers: save, universo vivo e memória dos personagens
   Surface.bind(canvas);
   if (data && data.save) startGame(data.save, false);
   else showTitle();

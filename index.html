@@ -43,6 +43,7 @@
       <div class="readout"><span>Porão</span><b id="r-cargo">0/20</b></div>
     </div>
     <div class="hud-btns">
+      <button id="b-nav" class="hb" title="Navegação e piloto automático (Tab)">Navegar</button>
       <button id="b-map" class="hb" title="Carta estelar (M)">Mapa</button>
       <button id="b-missions" class="hb" title="Contratos e Missões (K)">Missões</button>
       <button id="b-journal" class="hb" title="Diário de bordo (J)">Diário</button>
@@ -107,6 +108,7 @@
       <button id="btn-continue" class="btn primary big" hidden><span>Continuar expedição</span><small></small></button>
       <button id="btn-new" class="btn primary big"><span>Nova expedição</span><small>Um universo novo a cada partida</small></button>
       <button id="btn-controls" class="btn">Como pilotar</button>
+      <button id="btn-phone" class="btn">Controle pelo celular</button>
     </div>
     <ul class="title-facts">
       <li><b>∞</b> setores gerados</li>
@@ -147,6 +149,7 @@
     <div class="j-stats" id="j-stats"></div>
     <nav class="tabs" id="j-tabs">
       <button data-f="all" class="on">Tudo</button>
+      <button data-f="caso">Caso</button>
       <button data-f="missions">Missões</button>
       <button data-f="planet">Planetas</button>
       <button data-f="star">Estrelas</button>
@@ -192,6 +195,10 @@
       <button class="btn primary" data-p="resume">Continuar</button>
       <button class="btn" data-p="save">Salvar agora</button>
       <button class="btn" data-p="sound" id="p-sound">Som: ligado</button>
+      <button class="btn" data-p="phone">Controle pelo celular (G)</button>
+      <button class="btn" data-p="quality" id="p-quality">Qualidade</button>
+      <button class="btn" data-p="music" id="p-music">Música</button>
+      <button class="btn" data-p="voice" id="p-voice">Voz do computador</button>
       <button class="btn" data-p="title">Voltar ao título</button>
     </div>
     <div id="p-controls"></div>
@@ -209,17 +216,32 @@
 </section>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
 <script src="js/utils.js"></script>
 <script src="js/data.js"></script>
 <script src="js/audio.js"></script>
+<script src="js/music.js"></script>
 <script src="js/world.js"></script>
 <script src="js/missions.js"></script>
 <script src="js/textures.js"></script>
 <script src="js/render3d.js"></script>
+<script src="js/quality.js"></script>
+<script src="js/post.js"></script>
+<script src="js/skybox.js"></script>
+<script src="js/globe.js"></script>
+<script src="js/flight.js"></script>
+<script src="js/space3d.js"></script>
+<script src="js/elevator.js"></script>
+<script src="js/flora.js"></script>
+<script src="js/nav.js"></script>
 <script src="js/surface.js"></script>
+<script src="js/cloud.js"></script>
+<script src="js/mind.js"></script>
+<script src="js/story.js"></script>
 <script src="js/deck.js"></script>
 <script src="js/game.js"></script>
 <script src="js/ui.js"></script>
+<script src="js/remote.js"></script>
 <script src="js/main.js"></script>
 </body>
 </html>

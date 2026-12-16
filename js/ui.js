@@ -24,6 +24,7 @@ const UI = {
     this.radarCtx = this.radar.getContext('2d');
 
     $('#b-map').addEventListener('click', () => this.openMap());
+    $('#b-nav').addEventListener('click', () => Nav.open());
     $('#b-missions')?.addEventListener('click', () => this.openJournal('missions'));
     $('#b-journal').addEventListener('click', () => this.openJournal());
     $('#b-pause').addEventListener('click', () => this.openPause());
@@ -87,6 +88,10 @@ const UI = {
       if (k === 'resume') this.closeModal();
       else if (k === 'save') writeSave(false);
       else if (k === 'sound') { Sfx.setMuted(!Sfx.muted); this.renderPause(); }
+      else if (k === 'phone') { this.closeModal(); Remote.openDialog(); }
+      else if (k === 'quality') { Quality.cycle(); this.renderPause(); }
+      else if (k === 'music') { Audio2.setMusic(!Audio2.musicOn); this.renderPause(); }
+      else if (k === 'voice') { Audio2.setVoice(!Audio2.voiceOn); this.renderPause(); }
       else if (k === 'title') { writeSave(); this.closeModal(); showTitle(); }
     });
 
@@ -285,6 +290,18 @@ const UI = {
         return;
       }
     }
+    const so = Story.hudTarget();
+    if (so) {
+      el.dataset.state = 'mission';
+      el.style.setProperty('--mc', '#e8b04a');
+      $('#obj-kicker').textContent = 'A Cratera Calada';
+      $('#obj-text').textContent = so.label;
+      const dx = so.x - sh.x, dy = so.y - sh.y;
+      const d = Math.hypot(dx, dy);
+      $('#obj-dist').textContent = d > SECTOR * 0.1 ? `${fmtNum(d / SECTOR, 1)} UA` : `${fmtInt(d * 10)} km`;
+      $('#obj-arrow').style.transform = `rotate(${angleDiff(R3.camYaw, Math.atan2(dy, dx)) - Math.PI / 2}rad)`;
+      return;
+    }
     if (!G.objective) {
       el.dataset.state = 'free';
       $('#obj-kicker').textContent = 'Missão cumprida';
@@ -317,6 +334,8 @@ const UI = {
       html = Surface.prompt(T);
     } else if (G.deck) {
       html = Deck.prompt(T);
+    } else if (Space3D.active) {
+      html = Space3D.prompt(T);
     } else if (G.canRescue) {
       html = `${T ? '<kbd>Ação</kbd>' : '<kbd>R</kbd>'} Sem combustível: chamar o reboque da Guilda (custa metade dos créditos)`;
     } else if (G.nearStation) {
@@ -502,6 +521,7 @@ const UI = {
 
   // ---- Painéis ----
   openModal(name) {
+    if (document.pointerLockElement) document.exitPointerLock?.();
     document.querySelectorAll('.modal').forEach(m => { m.hidden = m.id !== name; });
     G.modal = name;
     Sfx.setEngine(0);
@@ -543,16 +563,22 @@ const UI = {
         <div><dt>Scan</dt><dd>Segure perto de planetas e anomalias</dd></div>
         <div><dt>Turbo / Freio</dt><dd>Mais velocidade ou parar</dd></div>
         <div><dt>Ação</dt><dd>Atracar, pousar e chamar reboque</dd></div>
+        <div><dt>Celular como controle</dt><dd>Tecla G no computador: botões de Dobra, Salto e Alvo</dd></div>
         <div><dt>Vista</dt><dd>Câmera orbital ou de perseguição</dd></div></dl></div>`;
     }
     return `<div class="controls"><h4>Controles</h4><dl>
-      <div><dt><kbd>W</kbd> <kbd>A</kbd> <kbd>D</kbd> ou setas</dt><dd>Acelerar e girar</dd></div>
-      <div><dt><kbd>S</kbd></dt><dd>Retrofoguetes (frear)</dd></div>
-      <div><dt><kbd>Shift</kbd></dt><dd>Turbo (gasta mais deutério)</dd></div>
-      <div><dt><kbd>Espaço</kbd></dt><dd>Laser de mineração</dd></div>
+      <div><dt>Mouse (clique na tela) ou setas</dt><dd>Arfagem e guinada</dd></div>
+      <div><dt><kbd>W</kbd> · <kbd>S</kbd> · <kbd>A</kbd> <kbd>D</kbd></dt><dd>Empuxo · freio · rolagem</dd></div>
+      <div><dt><kbd>Shift</kbd></dt><dd>Pós-combustor (gasta mais deutério)</dd></div>
+      <div><dt><kbd>Espaço</kbd> ou clique</dt><dd>Laser de mineração (no espaço)</dd></div>
       <div><dt><kbd>E</kbd> segurado</dt><dd>Escanear</dd></div>
-      <div><dt><kbd>F</kbd></dt><dd>Atracar no posto ou pousar em planeta catalogado</dd></div>
-      <div><dt>Voo no planeta</dt><dd><kbd>W</kbd> <kbd>A</kbd> <kbd>D</kbd> pilotar, <kbd>Espaço</kbd> sobe, <kbd>Q</kbd> desce, <kbd>F</kbd> pousa abaixo de 60 m; subir bastante volta ao espaço</dd></div>
+      <div><dt><kbd>Tab</kbd></dt><dd>Navegação: lista de planetas, estações, elevadores e estrelas vizinhas, com piloto automático</dd></div>
+      <div><dt><kbd>Z</kbd></dt><dd>Liga ou desliga o piloto automático até o alvo</dd></div>
+      <div><dt><kbd>T</kbd> · segure <kbd>Y</kbd></dt><dd>Escolher alvo · alinhar com o alvo</dd></div>
+      <div><dt><kbd>V</kbd></dt><dd>Motor de dobra (viagem dentro do sistema; freia sozinho ao chegar)</dd></div>
+      <div><dt><kbd>B</kbd></dt><dd>Salto entre estrelas (destino: clique no mapa ou próximo monólito)</dd></div>
+      <div><dt><kbd>F</kbd> · <kbd>X</kbd></dt><dd>Atracar na estação · ligar/desligar o assistente de voo</dd></div>
+      <div><dt>Voo no planeta</dt><dd>Desça abaixo de 45 km para entrar na atmosfera. <kbd>Espaço</kbd> sobe, <kbd>Q</kbd> desce, <kbd>F</kbd> pousa abaixo de 65 m; acima de 50 km volta ao espaço</dd></div>
       <div><dt>Em solo</dt><dd><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> andar, <kbd>Shift</kbd> correr, <kbd>Espaço</kbd> pular / segure para Jetpack EVA, <kbd>E</kbd> coletar, <kbd>F</kbd> embarca</dd></div>
       <div><dt><kbd>M</kbd> · <kbd>K</kbd> · <kbd>J</kbd> · <kbd>T</kbd></dt><dd>Mapa · Missões · Diário · Alternar rastreio</dd></div>
       <div><dt><kbd>C</kbd></dt><dd>Câmera orbital ou de perseguição</dd></div>
@@ -736,8 +762,10 @@ const UI = {
       const keys = act === 'sell' ? [arg] : Object.keys(S.cargo);
       let gain = 0;
       for (const k of keys) {
-        gain += (S.cargo[k] || 0) * Math.round(ORES[k].price * st.prices[k]);
+        const qty = S.cargo[k] || 0;
+        gain += qty * Math.round(ORES[k].price * st.prices[k]);
         delete S.cargo[k];
+        Cloud.trade(st, k, qty);
       }
       S.credits += gain;
       Sfx.buy();
@@ -792,6 +820,15 @@ const UI = {
       <div><b>${S.stats.mined}</b><span>asteroides minerados</span></div>
       <div><b>${S.stats.samples || 0}</b><span>amostras de solo</span></div>`;
 
+    if (f === 'caso') {
+      const n = Story.items().length;
+      if (this.journalSel === null || this.journalSel >= n) this.journalSel = n ? 0 : -1;
+      const h = Story.journalHtml(this.journalSel);
+      $('#j-list').innerHTML = h.list;
+      $('#j-detail').innerHTML = h.detail;
+      $('#cmb-go')?.addEventListener('click', e => Story.combine(e.currentTarget.dataset.a, $('#cmb-b').value));
+      return;
+    }
     if (f === 'missions') {
       const mList = S.missions || [];
       if (!mList.length) {
@@ -865,7 +902,18 @@ const UI = {
       this.map.y = d.my - (e.clientY - d.y) / this.map.scale;
     });
     const end = () => { this.map.drag = null; };
-    c.addEventListener('pointerup', end);
+    c.addEventListener('pointerup', e => {
+      const d = this.map.drag;
+      if (d && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 6 && G.S) {
+        const r = c.getBoundingClientRect();
+        const sx = Math.round(this.map.x + (e.clientX - r.left - r.width / 2) / this.map.scale);
+        const sy = Math.round(this.map.y + (e.clientY - r.top - r.height / 2) / this.map.scale);
+        G.S.jumpTarget = { sx, sy };
+        const dd = Math.hypot(sx - G.csx, sy - G.csy);
+        UI.toast(dd ? `Destino do salto: setor ${sx} · ${sy} (${fmtNum(dd * SECTOR_LY, 1)} anos-luz). Feche o mapa e aperte B.` : 'Você já está neste setor.', 'info');
+      }
+      end();
+    });
     c.addEventListener('pointercancel', end);
     c.addEventListener('wheel', e => {
       e.preventDefault();
@@ -993,7 +1041,19 @@ const UI = {
     x.beginPath(); x.moveTo(9, 0); x.lineTo(-6, -6); x.lineTo(-3, 0); x.lineTo(-6, 6); x.closePath(); x.fill();
     x.restore();
 
-    $('#map-info').textContent = `Setor ${G.csx} · ${G.csy} · ${Object.keys(G.S.visited).length} setores visitados`;
+    if (G.S.jumpTarget) {
+      const [jx, jy] = toS(G.S.jumpTarget.sx, G.S.jumpTarget.sy);
+      x.strokeStyle = 'rgba(180,140,255,0.95)';
+      x.lineWidth = 2;
+      x.setLineDash([5, 4]);
+      x.beginPath(); x.arc(jx, jy, 14 + Math.sin(t * 4) * 2, 0, TAU); x.stroke();
+      const [hx, hy] = toS(G.csx, G.csy);
+      x.beginPath(); x.moveTo(hx, hy); x.lineTo(jx, jy); x.stroke();
+      x.setLineDash([]);
+      x.fillStyle = 'rgba(180,140,255,0.95)';
+      x.fillText('DESTINO DO SALTO', jx, jy + 20);
+    }
+    $('#map-info').textContent = `Setor ${G.csx} · ${G.csy} · ${Object.keys(G.S.visited).length} setores visitados · clique num setor para escolher o destino do salto (B)`;
   },
 
   // ---- Pausa, morte e final ----
@@ -1005,6 +1065,9 @@ const UI = {
 
   renderPause() {
     $('#p-sound').textContent = Sfx.muted ? 'Som: desligado' : 'Som: ligado';
+    $('#p-quality').textContent = Quality.label();
+    $('#p-music').textContent = `Música: ${Audio2.musicOn ? 'ligada' : 'desligada'}`;
+    $('#p-voice').textContent = `Voz do computador: ${Audio2.voiceOn ? 'ligada' : 'desligada'}`;
     $('#p-seed').textContent = `Hash do universo: ${formatSeedHash(G.S.seed)} (${G.S.seed})`;
     $('#p-controls').innerHTML = this.controlsHtml();
   },

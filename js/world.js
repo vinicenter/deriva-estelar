@@ -142,9 +142,11 @@ class World {
       let orbit = star.r * (st.blackhole ? 3.2 : 2) + 360 + rng.range(0, 140);
       const nPlanets = isHome ? rng.int(3, 6) : st.blackhole ? rng.int(0, 2) : rng.int(1, 6);
       const dir = rng.chance(0.5) ? 1 : -1;
+      const tarsaSlot = isHome ? rng.int(0, Math.min(nPlanets, 3) - 1) : -1;
+      let tarsaPlaced = false;
       for (let i = 0; i < nPlanets && orbit < 2700; i++) {
         const zone = orbit < 1000 ? 0 : orbit < 1900 ? 1 : 2;
-        let typeKey = rng.weighted(ZONE_TYPES[zone]);
+        let typeKey = (isHome && i === tarsaSlot) ? 'desertico' : rng.weighted(ZONE_TYPES[zone]);
         if (isHome && i === 0 && typeKey === 'gasoso') {
           typeKey = rng.pick(['oceanico', 'exuberante', 'desertico', 'rochoso', 'vulcanico', 'cristalino']);
         }
@@ -175,6 +177,30 @@ class World {
           moons,
           x: 0, y: 0,
         };
+        // Tarsa: o mundo de sal e rocha vermelha do sistema inicial, onde começa "A Cratera Calada"
+        if (isHome && !tarsaPlaced && (i === tarsaSlot || typeKey === 'desertico')) {
+          p.name = 'Tarsa';
+          p.story = 'tarsa';
+          tarsaPlaced = true;
+        }
+        // Civilização (gerador separado: não altera o resto do universo nem saves antigos)
+        {
+          const cr = makeRng(hash32(this.seed, sx, sy, 900 + i));
+          const habitable = ['oceanico', 'exuberante', 'desertico', 'gelado', 'rochoso'].includes(typeKey);
+          let civ = 0;
+          if (isHome && typeKey === 'oceanico') civ = 3;
+          else if (habitable && !st.blackhole) {
+            const ch = 0.3 * Math.exp(-dHome / 8);
+            const roll = cr.next();
+            civ = roll < ch * 0.25 ? 3 : roll < ch * 0.6 ? 2 : roll < ch ? 1 : 0;
+          }
+          if (civ) {
+            p.civ = civ;
+            const kinds = ['Colônia', 'Confederação', 'Hegemonia'];
+            p.civName = `${kinds[civ - 1]} de ${genName(cr)}`;
+          }
+        }
+        if (p.story === 'tarsa') { p.civ = 2; p.civName = 'Casas de Tarsa'; }
         sec.planets.push(p);
         orbit += (typeKey === 'gasoso' ? 520 : 380) + rng.range(0, 180);
       }
@@ -422,6 +448,8 @@ function describeShip(t) {
 }
 
 // ---- Descrições científicas ----
+const CIV_LABEL = ['', 'colônia com espaçoporto', 'elevador espacial', 'elevador espacial e catapulta eletromagnética'];
+
 function describePlanet(p) {
   const rng = makeRng(hash32(p.seed, 31337));
   const t = p.type;
@@ -436,6 +464,9 @@ function describePlanet(p) {
   const parts = [rng.pick(TYPE_OPENINGS[p.typeKey]), rng.pick(PLANET_FEATURES)];
   if (life !== 'none') parts.push(rng.pick(LIFE_TEXT[life]));
   if (p.rings) parts.push('Um sistema de anéis de gelo e poeira circunda o equador.');
+  if (p.civ >= 3) parts.push('Uma civilização avançada mantém aqui um elevador espacial e uma catapulta eletromagnética que lança naves direto para a órbita.');
+  else if (p.civ === 2) parts.push('Um elevador espacial liga a superfície a um terminal em órbita: subir e descer custa quase nada.');
+  else if (p.civ === 1) parts.push('Luzes de uma colônia pontilham o lado noturno.');
 
   return {
     life,
@@ -450,6 +481,7 @@ function describePlanet(p) {
       ['Atmosfera', atm],
       ['Pressão', p.typeKey === 'gasoso' ? 'Sem superfície' : `${fmtNum(pressure, 2)} atm`],
       ['Vida', LIFE[life].label],
+      ...(p.civ ? [['Civilização', `${p.civName} · ${CIV_LABEL[p.civ]}`]] : []),
       ['Órbita', `${fmtNum(p.orbitR / SECTOR * 4.2, 2)} UA`],
     ],
   };

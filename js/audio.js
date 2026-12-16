@@ -126,6 +126,15 @@ const Sfx = {
     if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.55, this.ctx.currentTime, 0.05);
   },
 
+  // A Cratera Calada engole o som: k = 0 (normal) a 1 (quase mudo)
+  setSilence(k) {
+    if (!this.master || this.muted) return;
+    k = clamp(k, 0, 1);
+    if (Math.abs(k - (this.silence || 0)) < 0.01) return;
+    this.silence = k;
+    this.master.gain.setTargetAtTime(0.55 * (1 - k * 0.94), this.ctx.currentTime, 0.4);
+  },
+
   setEngine(level, boost) {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
