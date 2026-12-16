@@ -276,6 +276,18 @@ const UI = {
         return;
       }
     }
+    const so = Story.hudTarget();
+    if (so) {
+      el.dataset.state = 'mission';
+      el.style.setProperty('--mc', '#e8b04a');
+      $('#obj-kicker').textContent = 'A Cratera Calada';
+      $('#obj-text').textContent = so.label;
+      const dx = so.x - sh.x, dy = so.y - sh.y;
+      const d = Math.hypot(dx, dy);
+      $('#obj-dist').textContent = d > SECTOR * 0.1 ? `${fmtNum(d / SECTOR, 1)} UA` : `${fmtInt(d * 10)} km`;
+      $('#obj-arrow').style.transform = `rotate(${Math.atan2(dy, dx)}rad)`;
+      return;
+    }
     if (!G.objective) {
       el.dataset.state = 'free';
       $('#obj-kicker').textContent = 'Missão cumprida';
@@ -794,6 +806,14 @@ const UI = {
       <div><b>${S.stats.mined}</b><span>asteroides minerados</span></div>
       <div><b>${S.stats.samples || 0}</b><span>amostras de solo</span></div>`;
 
+    if (f === 'caso') {
+      const n = (Story.st && Story.st.clues || []).length;
+      if (this.journalSel === null || this.journalSel >= n) this.journalSel = n ? 0 : -1;
+      const h = Story.journalHtml(this.journalSel);
+      $('#j-list').innerHTML = h.list;
+      $('#j-detail').innerHTML = h.detail;
+      return;
+    }
     if (f === 'missions') {
       const mList = S.missions || [];
       if (!mList.length) {

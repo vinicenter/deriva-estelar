@@ -808,3 +808,7 @@ em.life { font-style: normal; font-family: var(--f-mono); font-size: 0.62rem; te
 .npc-form { display: flex; gap: 8px; margin-top: 10px; }
 .npc-in { flex: 1; min-width: 0; background: rgba(8, 12, 20, 0.85); border: 1px solid rgba(140, 170, 210, 0.35); color: inherit; padding: 8px 10px; border-radius: 6px; font: inherit; }
 .npc-in:focus { outline: none; border-color: rgba(255, 190, 90, 0.7); }
+
+/* Cenas da história */
+#dialog[data-tone="story"] .panel { border-color: rgba(232, 176, 74, 0.55); box-shadow: 0 0 40px rgba(232, 176, 74, 0.12); }
+#dialog[data-tone="story"] .kicker { color: #e8b04a; }

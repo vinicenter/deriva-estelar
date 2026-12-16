@@ -171,6 +171,8 @@ class World {
           moons,
           x: 0, y: 0,
         };
+        // Tarsa: o mundo de sal e rocha vermelha do sistema inicial, onde começa "A Cratera Calada"
+        if (isHome && typeKey === 'desertico') { p.name = 'Tarsa'; p.story = 'tarsa'; }
         // Civilização (gerador separado: não altera o resto do universo nem saves antigos)
         {
           const cr = makeRng(hash32(this.seed, sx, sy, 900 + i));
@@ -188,6 +190,7 @@ class World {
             p.civName = `${kinds[civ - 1]} de ${genName(cr)}`;
           }
         }
+        if (p.story === 'tarsa') { p.civ = 2; p.civName = 'Casas de Tarsa'; }
         sec.planets.push(p);
         orbit += isHome ? 400 : (typeKey === 'gasoso' ? 560 : 420) + rng.range(0, 200);
       }

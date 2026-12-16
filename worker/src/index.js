@@ -78,6 +78,10 @@ async function playerApi(req, env, url) {
       return json(await p.putSave(b.save, b.t));
     }
   }
+  if (url.pathname === '/api/player/story' && req.method === 'POST') {
+    const b = await body(req);
+    return json(await p.story(b && b.kind, b && b.data));
+  }
   if (url.pathname === '/api/player/rep') {
     if (req.method === 'GET') return json(await p.reputation());
     if (req.method === 'POST') { const b = await body(req); return json({ v: await p.addRep(b && b.f, b && b.d) }); }

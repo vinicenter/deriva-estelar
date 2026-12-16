@@ -1,6 +1,7 @@
 // Jogador: um Durable Object por jogador. Guarda o save (para a TV não perder o progresso), a reputação
 // com as facções e o que cada personagem lembra dele. A chave do jogador só é aceita se bater com a primeira.
 import { DurableObject } from 'cloudflare:workers';
+import { applyEvent, freshState, view } from './story.js';
 
 const MAX_SAVE = 900_000; // caracteres
 const MEM_PER_NPC = 12;
@@ -72,6 +73,17 @@ export class Player extends DurableObject {
 
   reputation() {
     return Object.fromEntries(this.sql.exec('SELECT f, v FROM rep').toArray().map(r => [r.f, r.v]));
+  }
+
+  // ---- História ----
+  storyState() {
+    try { return JSON.parse(this.get('story') || 'null') || freshState(); } catch { return freshState(); }
+  }
+
+  story(kind, data) {
+    const { state, out } = applyEvent(this.storyState(), String(kind || 'sync'), data && typeof data === 'object' ? data : {});
+    this.set('story', JSON.stringify(state));
+    return view(state, out);
   }
 
   // Limite de conversas por hora: protege a cota do Workers AI
