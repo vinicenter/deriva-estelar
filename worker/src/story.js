@@ -9,7 +9,9 @@ export const CLUES = {
   casaco_cinza: { title: 'Homens de casaco cinza', text: 'Na semana antes do sumiço, dois homens de casaco cinza da Casa Dorn visitaram a salina 7 e mediram o terreno sem pedir licença.' },
   sal_canta: { title: '"O sal canta"', text: 'Davi andava calado. Dizia à mãe que, perto da Cratera, "ouvia o sal cantar".' },
   pouso: { title: 'Marcas de pouso sem registro', text: 'Na borda da Cratera há marcas frescas de pouso de uma nave pequena. Nenhum pouso foi registrado na Guilda nesses dias.' },
-  bota: { title: 'A bota com cristal', text: 'Uma bota de salineiro, do tamanho de um rapaz, caída na borda. Por dentro cresce um cristal escuro que zumbe quando você chega perto.' },
+  bota: { title: 'A bota com cristal', text: 'Uma bota de salineiro, do tamanho de um rapaz, caída na trilha que desce para a Fenda. Por dentro cresce um cristal escuro que zumbe quando você chega perto.' },
+  radio: { title: 'A última gravação', text: 'O rádio de Davi, caído na borda leste, ainda guarda a última gravação: "Mãe, o sal tá cantando alto hoje. Tem uma nave sem luz na borda. Se eu não voltar, não deixa a Casa ficar com a salina."' },
+  emblema: { title: 'O brasão no casco', text: 'Uma lasca de casco arrancada no pouso, cinza-chumbo, com o brasão da Casa Dorn: uma torre sobre três ondas de sal.' },
   arquivado: { title: 'Caso arquivado em um dia', text: 'O Inspetor Hollis Varga, da Guilda, arquivou o sumiço de Davi um dia depois da queixa, sem pisar em Tarsa.' },
   dorn_pagou: { title: 'A Casa Dorn pagou', text: 'Varga confessou: um cobrador da Casa Dorn pagou para o caso ser arquivado e para o pouso na Cratera sumir dos registros.' },
   cristal_salina: { title: 'Cristal na salina 7', text: 'Segundo Varga, a Casa Dorn quer a salina 7 porque ali cresce Cristal do Vazio, o que afina os motores de salto. Vale mais que todo o sal de Tarsa.' },
@@ -29,8 +31,8 @@ export const DEDUCTIONS = {
 // ---- Passos ----
 export const STEPS = {
   chamado: { obj: 'Pouse na base do elevador de Tarsa, no sistema Colibri, e procure Ilva Brannam.', poi: 'tarsa_base' },
-  cratera: { obj: 'Vá até a Cratera Calada, 38 km a leste da base do elevador de Tarsa.', poi: 'cratera' },
-  guilda: { obj: 'Na Estação Colibri, procure o Inspetor Hollis Varga, da Guilda. Se ele negar, combine pistas no diário e mostre a prova.', poi: 'colibri' },
+  cratera: { obj: 'Vá até a Cratera Calada, 38 km a leste da base. Pouse, ande e procure pistas com o scanner (segure E): siga as pegadas.', poi: 'cratera' },
+  guilda: { obj: 'Na Estação Colibri, procure o Inspetor Hollis Varga, da Guilda. Se ele negar, mostre uma prova de que a nave era da Casa Dorn.', poi: 'colibri' },
   ilva2: { obj: 'Volte à base de Tarsa e mostre a Ilva a bota com cristal (fale com ela na cabine do elevador).', poi: 'tarsa_base' },
   eco: { obj: 'Leve o cristal da bota até a Fenda, no fundo da Cratera Calada. Chegue a menos de 350 m.', poi: 'cratera' },
   outro_lado: { obj: 'Combine no diário o eco da Fenda com o que Ilva contou do pai.', poi: 'cratera' },
@@ -63,8 +65,25 @@ const SCENES = {
     kicker: 'Tarsa · Cratera Calada', title: 'O silêncio',
     body: [
       'O vento para de uma vez, como se alguém tivesse fechado uma porta. O som do motor some. Até o seu próprio respirar parece longe.',
-      'Na borda leste, a areia guarda marcas frescas de pouso de uma nave pequena. Os registros da Guilda não mostram pouso nenhum aqui.',
-      'Perto delas, uma bota de salineiro, do tamanho de um rapaz. Por dentro, cresce um cristal escuro. Quando você se aproxima, ele zumbe.',
+      'Lá embaixo, no fundo de sal, a Fenda tremula. Na borda leste, a areia ainda guarda alguma coisa: pegadas descendo, marcas que o vento não apagou.',
+      'Pouse, desça a pé e use o scanner. O que aconteceu aqui nove dias atrás ainda está no chão.',
+    ],
+  },
+  radio: {
+    kicker: 'Cratera Calada · rádio de salineiro', title: 'A última gravação',
+    body: [
+      'O rádio está rachado, mas a luz vermelha ainda pisca. Você aperta o botão de repetir.',
+      'Chiado. Vento. A voz de um rapaz, baixa e rápida: "Mãe, o sal tá cantando alto hoje. Tem uma nave sem luz na borda. Dois homens. Eles tão me vendo."',
+      'Uma pausa longa. "Se eu não voltar, não deixa a Casa ficar com a salina. E não deixa ninguém vir aqui de noite."',
+      'A gravação acaba no meio de uma palavra.',
+    ],
+  },
+  caca: {
+    kicker: 'Rádio aberto · Casa Dorn', title: 'Caçada',
+    body: [
+      'Um chiado corta o rádio da Andorinha. Voz calma, de quem não precisa gritar.',
+      '"Piloto da Andorinha, aqui é a escolta da Casa Dorn. O inspetor falou demais e você ouviu demais. Pouse onde estiver e entregue o que achou na Cratera."',
+      'No radar, um ponto vermelho vem rápido pelo leste.',
     ],
   },
   eco: {
@@ -133,6 +152,7 @@ const TALKS = {
       return ['Hollis Varga ajeita o colarinho do uniforme da Guilda. "O caso Brannam? Arquivado. Rapaz de salina some todo ano, a Cratera é perigosa. Não houve pouso nenhum. Está tudo nos registros."', 'Ele sorri demais para quem não tem nada a esconder.'];
     },
     present: {
+      emblema: { step: 'guilda', reply: 'Varga olha a lasca com o brasão e senta, devagar. "Onde você achou isso?" Ele não espera resposta. "Um cobrador da Casa Dorn me pagou para arquivar e apagar o pouso. A Casa quer a salina 7. Tem Cristal do Vazio crescendo ali, piloto. O rapaz achou uma pedra e não quis vender."', give: ['dorn_pagou', 'cristal_salina'], flag: 'varga_confessou', next: 'ilva2' },
       nave_dorn: { step: 'guilda', reply: 'Varga perde a cor. Olha para a porta, depois para você. "Não aqui." Ele baixa a voz. "Um cobrador da Casa Dorn me pagou para arquivar e apagar o pouso. A Casa quer a salina 7. Tem Cristal do Vazio crescendo ali, piloto. Vale mais que todo o sal de Tarsa. O rapaz achou uma pedra e não quis vender."', give: ['dorn_pagou', 'cristal_salina'], flag: 'varga_confessou', next: 'ilva2' },
       pouso: { reply: '"Marca na areia não é prova. O vento de Tarsa faz desenho de tudo." Ele cruza os braços.' },
       casaco_cinza: { reply: '"Metade de Tarsa usa casaco cinza. Isso não prova nada."' },
@@ -158,6 +178,7 @@ const TALKS = {
   'Casimir Dorn': {
     kicker: 'Tarsa · salão da Casa Dorn',
     intro(s) {
+      if (s.flags.caca === 'abatido') return ['Casimir Dorn não serve copo nenhum hoje. "Você derrubou uma nave da Casa, piloto. Isso tem preço. Mas eu sou um homem prático: ainda podemos fazer negócio."'];
       return [at(s) >= at({ step: 'eco' })
         ? 'Casimir Dorn serve dois copos sem perguntar. "Dizem que você anda perguntando sobre a salina 7. Toda pergunta tem preço, piloto. Toda resposta também."'
         : 'Casimir Dorn, cobrador da Casa Dorn, mal olha para você. "O elevador é da Casa. As salinas logo serão. Se quer subir, paga."'];
@@ -237,12 +258,36 @@ export function applyEvent(state, kind, data = {}) {
       }
       break;
     case 'crater':
-      if (data.planet === 'tarsa' && s.step === 'cratera') {
-        go(s, 'guilda');
-        addClue(s, 'pouso', out); addClue(s, 'bota', out);
+      if (data.planet === 'tarsa' && s.step === 'cratera' && !s.flags.cratera_vista) {
+        s.flags.cratera_vista = true;
         queue('cratera');
       }
       break;
+    case 'found': {
+      // pistas físicas da Cratera, achadas a pé com o scanner
+      const id = String(data.id || '');
+      if (!['pouso', 'bota', 'radio', 'emblema'].includes(id) || at(s) < at({ step: 'cratera' })) break;
+      addClue(s, id, out);
+      if (id === 'radio') queue('radio');
+      if (s.step === 'cratera' && s.clues.includes('pouso') && s.clues.includes('bota')) {
+        go(s, 'guilda');
+        out.toasts.push('O que a Cratera guardava já basta. A Guilda tem explicações a dar.');
+      }
+      break;
+    }
+    case 'hunt_start':
+      if (s.flags.varga_confessou && !s.flags.caca && !s.flags.caca_inicio) { s.flags.caca_inicio = true; queue('caca'); }
+      break;
+    case 'hunt': {
+      // desfecho da caçada da Casa Dorn: abatido, fuga, refúgio na base ou advertência (você quase caiu)
+      const r = String(data.result || '');
+      if (!s.flags.caca_inicio || s.flags.caca || !['abatido', 'fuga', 'refugio', 'advertencia'].includes(r)) break;
+      s.flags.caca = r;
+      if (r === 'abatido') { addClue(s, 'emblema', out); out.toasts.push('A nave da Casa caiu no sal. Ninguém em Tarsa vai esquecer isso.'); }
+      else if (r === 'advertencia') out.toasts.push('O caçador da Casa recolhe as armas: "Da próxima vez, não erro de propósito."');
+      else out.toasts.push('Você despistou a Casa Dorn. Por enquanto.');
+      break;
+    }
     case 'echo':
       if (s.step === 'eco') {
         s.uses += 1;
@@ -327,6 +372,8 @@ export function view(s, out = {}) {
     uses: s.uses,
     final: s.flags.final || null,
     offerDorn: !!s.flags.oferta_dorn,
+    huntDue: !!(s.flags.varga_confessou && !s.flags.caca),
+    hunt: s.flags.caca || null,
     scenes: s.pending.map(id => ({ id, ...SCENES[id] })).filter(x => x.body),
     toasts: out.toasts || [],
     talk: out.talk || null,
