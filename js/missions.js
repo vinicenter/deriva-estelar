@@ -258,10 +258,18 @@ const Missions = {
 
   track(id) {
     if (!G.S) return;
-    G.S.trackedMission = G.S.trackedMission === id ? null : id;
+    if (id === '__objective__') {
+      G.S.trackedMission = null;
+    } else {
+      G.S.trackedMission = G.S.trackedMission === id ? null : id;
+    }
     Sfx.click();
     const m = this.tracked();
     UI.toast(m ? `Rastreando missão: ${m.title}` : 'Rastreando objetivo principal: Sinal do Farol.', 'info');
+    if (G.mode === 'play' && !G.surface && !G.deck) {
+      UI.updateObjective();
+      UI.updateMissionHud();
+    }
     writeSave();
   },
 
@@ -277,6 +285,10 @@ const Missions = {
     Sfx.click();
     const m = this.tracked();
     UI.toast(m ? `Bússola apontada para: ${m.title}` : 'Bússola apontada para: Sinal do Farol', 'info');
+    if (G.mode === 'play' && !G.surface && !G.deck) {
+      UI.updateObjective();
+      UI.updateMissionHud();
+    }
   },
 
   tracked() {

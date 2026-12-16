@@ -40,6 +40,25 @@ function strHash(s) {
   return h >>> 0;
 }
 
+function randomWorldSeed(prev = 0) {
+  let seed = 0;
+  for (let tries = 0; tries < 8 && (seed === 0 || seed === (prev >>> 0)); tries++) {
+    let r = (Math.random() * 4294967296) >>> 0;
+    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      r = buf[0];
+    }
+    seed = hash32(r, Date.now() & 0xffffffff, (Math.random() * 4294967296) >>> 0, tries);
+  }
+  return (seed || 1) >>> 0;
+}
+
+function formatSeedHash(seed) {
+  const hex = (seed >>> 0).toString(16).toUpperCase().padStart(8, '0');
+  return `${hex.slice(0, 4)}-${hex.slice(4)}`;
+}
+
 function mulberry32(a) {
   return function () {
     a |= 0;

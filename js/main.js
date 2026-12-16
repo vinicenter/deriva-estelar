@@ -58,7 +58,9 @@ function resetInput() {
 }
 
 function newGame() {
-  const seed = (Math.random() * 4294967296) >>> 0;
+  const prev = G.S?.seed ?? G.lastSeed ?? 0;
+  const seed = randomWorldSeed(prev);
+  G.lastSeed = seed;
   clearSave();
   startGame(newSave(seed), true);
 }
@@ -91,6 +93,7 @@ function showTitle() {
   delete $('#btn-new').dataset.confirm;
 
   // Fundo: sobrevoo lento por um sistema gerado na hora
+  G.titleSeed = randomWorldSeed(G.titleSeed);
   G.world = new World(G.titleSeed);
   Tex.clear();
   G.cam.x = -1600;
@@ -289,7 +292,7 @@ function frame(now) {
 
 function boot(data) {
   canvas = $('#game');
-  G.titleSeed = (Math.random() * 4294967296) >>> 0;
+  G.titleSeed = randomWorldSeed();
   try { if (localStorage.getItem('deriva-estelar-cam') === 'chase') R3.camMode = 'chase'; } catch { /* armazenamento indisponível */ }
   if (!R3.init(canvas, $('#overlay'))) {
     $('#title').hidden = false;

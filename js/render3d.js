@@ -1684,7 +1684,7 @@ const R3 = {
     return (r * this.focal) / Math.max(1, d);
   },
 
-  drawEdgeArrow(x, wx, wy, pad, rgba) {
+  drawEdgeArrow(x, wx, wy, pad, rgba, tag = '') {
     const W = this.W, H = this.H, dpr = this.dpr;
     const p = this.project(wx, wy);
     const inside = !p.behind && p.sx > pad && p.sx < W - pad && p.sy > pad && p.sy < H - pad;
@@ -1693,8 +1693,10 @@ const R3 = {
     if (p.behind) { dx = -dx; dy = -dy; }
     const ang = Math.atan2(dy, dx);
     const k = Math.min((W / 2 - pad) / Math.abs(Math.cos(ang) || 1e-6), (H / 2 - pad) / Math.abs(Math.sin(ang) || 1e-6));
+    const ax = W / 2 + Math.cos(ang) * k;
+    const ay = H / 2 + Math.sin(ang) * k;
     x.save();
-    x.translate(W / 2 + Math.cos(ang) * k, H / 2 + Math.sin(ang) * k);
+    x.translate(ax, ay);
     x.rotate(ang);
     x.fillStyle = rgba;
     x.beginPath();
@@ -1702,6 +1704,16 @@ const R3 = {
     x.closePath();
     x.fill();
     x.restore();
+    if (tag) {
+      x.save();
+      x.fillStyle = rgba;
+      x.textAlign = 'center';
+      x.textBaseline = 'middle';
+      const lx = clamp(ax - Math.cos(ang) * 28 * dpr, 56 * dpr, W - 56 * dpr);
+      const ly = clamp(ay - Math.sin(ang) * 22 * dpr, 24 * dpr, H - 24 * dpr);
+      x.fillText(tag, lx, ly);
+      x.restore();
+    }
     return null;
   },
 
@@ -1742,7 +1754,10 @@ const R3 = {
           const txt = G.S.scanned[a.id] ? 'DESTROÇOS SAQUEADOS' : (a.missionId ? 'SINAL SOS · CAIXA-PRETA' : 'DESTROÇOS · SINAL FRACO');
           const col = G.S.scanned[a.id] ? 'rgba(154,163,181,0.5)' : (a.missionId ? 'rgba(180,140,255,0.95)' : 'rgba(190,198,212,0.9)');
           label(a.x, a.y, 55, txt, col);
-        } else if (a.kind === 'monolith') label(a.x, a.y, 80, G.S.frags[a.frag] ? 'MONÓLITO DECIFRADO' : 'MONÓLITO DOS ANTIGOS', 'rgba(180,140,255,0.95)');
+        } else if (a.kind === 'monolith') {
+          const isTrackedObj = G.mode === 'play' && !(typeof Missions !== 'undefined' && Missions.tracked()) && G.objectiveIdx === a.frag;
+          if (!isTrackedObj) label(a.x, a.y, 80, G.S.frags[a.frag] ? 'MONÓLITO DECIFRADO' : 'MONÓLITO DOS ANTIGOS', 'rgba(180,140,255,0.95)');
+        }
         else if (a.kind === 'wormhole') label(a.x, a.y, a.r * 1.6, 'BURACO DE MINHOCA', 'rgba(180,140,255,0.85)');
       }
     }
@@ -1755,7 +1770,7 @@ const R3 = {
         const known = G.S.scanned[t.id];
         const r = this.screenR(t.x, t.y, t.r) + 14 * dpr;
         const c = 12 * dpr;
-        x.strokeStyle = known ? 'rgba(160,175,200,0.6)' : 'rgba(111,227,255,0.95)';
+        x.strokeStyle = known ? 'rgba(160,175,200,0.6)' : t.kind === 'monolith' ? 'rgba(180,140,255,0.95)' : 'rgba(111,227,255,0.95)';
         x.lineWidth = 1.6 * dpr;
         for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
           x.beginPath();
@@ -1774,8 +1789,34 @@ const R3 = {
       }
     }
 
-    // Marcadores de missões e seta do objetivo rastreado
+    // Marcadores de missões e objetivo rastreado (Monólito / Farol)
     const pad = 46 * dpr;
+    const drawTrackedObjective = () => {
+      if (!G.objective) return;
+      const isFarol = G.objectiveIdx >= FRAGMENT_COUNT;
+      const col = isFarol ? 'rgba(111,227,255,0.95)' : 'rgba(180,140,255,0.95)';
+      const title = isFarol ? 'FAROL' : `MONÓLITO ${ROMAN[G.objectiveIdx]}`;
+      const p = this.drawEdgeArrow(x, G.objective.x, G.objective.y, pad, col, title);
+      if (p && !p.behind && p.sx > pad && p.sx < W - pad && p.sy > pad && p.sy < H - pad) {
+        const rr = (10 + 2.5 * Math.sin(time * 4)) * dpr;
+        x.strokeStyle = col;
+        x.lineWidth = 1.9 * dpr;
+        x.beginPath();
+        x.moveTo(p.sx, p.sy - rr); x.lineTo(p.sx + rr, p.sy); x.lineTo(p.sx, p.sy + rr); x.lineTo(p.sx - rr, p.sy);
+        x.closePath();
+        x.stroke();
+        const pulse = (time * 0.7) % 1;
+        x.strokeStyle = isFarol ? `rgba(111,227,255,${0.65 * (1 - pulse)})` : `rgba(180,140,255,${0.65 * (1 - pulse)})`;
+        x.lineWidth = 1.3 * dpr;
+        x.beginPath();
+        x.arc(p.sx, p.sy, rr + pulse * 18 * dpr, 0, TAU);
+        x.stroke();
+        const d = dist(G.S.ship.x, G.S.ship.y, G.objective.x, G.objective.y);
+        const dTxt = d > SECTOR * 0.1 ? `${fmtNum(d / SECTOR, 1)} UA` : `${fmtInt(d * 10)} km`;
+        x.fillStyle = col;
+        x.fillText(`${title} · ${dTxt}`, p.sx, p.sy + rr + 8 * dpr);
+      }
+    };
     if (G.mode === 'play' && typeof Missions !== 'undefined') {
       const tracked = Missions.tracked();
       for (const m of G.S.missions || []) {
@@ -1796,13 +1837,9 @@ const R3 = {
           x.fillText(`MISSÃO · ${tgt.label.toUpperCase()}`, p.sx, p.sy + rr + 6 * dpr);
         }
       }
-      if (!tracked && G.objective) {
-        const col = G.objectiveIdx >= FRAGMENT_COUNT ? 'rgba(111,227,255,0.95)' : 'rgba(180,140,255,0.95)';
-        this.drawEdgeArrow(x, G.objective.x, G.objective.y, pad, col);
-      }
+      if (!tracked && G.objective) drawTrackedObjective();
     } else if (G.mode === 'play' && G.objective) {
-      const col = G.objectiveIdx >= FRAGMENT_COUNT ? 'rgba(111,227,255,0.95)' : 'rgba(180,140,255,0.95)';
-      this.drawEdgeArrow(x, G.objective.x, G.objective.y, pad, col);
+      drawTrackedObjective();
     }
 
     // Efeitos de tela

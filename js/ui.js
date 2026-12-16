@@ -240,14 +240,28 @@ const UI = {
     const list = G.S?.missions || [];
     if (!list.length) { box.hidden = true; this.lastMHud = ''; return; }
     box.hidden = false;
-    const html = list.map(m => {
+    const items = [];
+    if (G.objective) {
+      const isFarol = G.objectiveIdx >= FRAGMENT_COUNT;
+      const trObj = !G.S.trackedMission;
+      const col = isFarol ? '#6fe3ff' : '#b48cff';
+      const title = isFarol ? 'Farol' : `Monólito ${ROMAN[G.objectiveIdx]}`;
+      const n = G.S.frags.filter(Boolean).length;
+      const sub = isFarol ? 'Coordenadas decifradas' : `Sinal do Farol · ${n}/${FRAGMENT_COUNT}`;
+      items.push(`<div class="mh-item ${trObj ? 'tracked' : ''}" data-mid="__objective__" style="--mc:${col}" title="Clique para rastrear na bússola">
+        <b><span>${trObj ? '◆ ' : ''}${title}</span><span>${isFarol ? 'FAROL' : 'MONÓLITO'}</span></b>
+        <small>${sub}</small>
+      </div>`);
+    }
+    for (const m of list) {
       const meta = MISSION_KINDS[m.kind];
       const tr = G.S.trackedMission === m.id;
-      return `<div class="mh-item ${tr ? 'tracked' : ''}" data-mid="${escapeHtml(m.id)}" style="--mc:${meta.color}" title="Clique para ${tr ? 'voltar ao Farol' : 'rastrear na bússola'}">
+      items.push(`<div class="mh-item ${tr ? 'tracked' : ''}" data-mid="${escapeHtml(m.id)}" style="--mc:${meta.color}" title="Clique para ${tr ? 'voltar ao Farol' : 'rastrear na bússola'}">
         <b><span>${tr ? '◆ ' : ''}${escapeHtml(m.title)}</span><span>${meta.badge}</span></b>
         <small>${escapeHtml(Missions.statusText(m))}</small>
-      </div>`;
-    }).join('');
+      </div>`);
+    }
+    const html = items.join('');
     if (html !== this.lastMHud) { box.innerHTML = html; this.lastMHud = html; }
   },
 
@@ -272,7 +286,7 @@ const UI = {
         const dx = tgt.x - sh.x, dy = tgt.y - sh.y;
         const d = Math.hypot(dx, dy);
         $('#obj-dist').textContent = d > SECTOR * 0.1 ? `${fmtNum(d / SECTOR, 1)} UA` : `${fmtInt(d * 10)} km`;
-        $('#obj-arrow').style.transform = `rotate(${Math.atan2(dy, dx)}rad)`;
+        $('#obj-arrow').style.transform = `rotate(${angleDiff(R3.camYaw, Math.atan2(dy, dx)) - Math.PI / 2}rad)`;
         return;
       }
     }
@@ -285,7 +299,7 @@ const UI = {
       const dx = so.x - sh.x, dy = so.y - sh.y;
       const d = Math.hypot(dx, dy);
       $('#obj-dist').textContent = d > SECTOR * 0.1 ? `${fmtNum(d / SECTOR, 1)} UA` : `${fmtInt(d * 10)} km`;
-      $('#obj-arrow').style.transform = `rotate(${Math.atan2(dy, dx)}rad)`;
+      $('#obj-arrow').style.transform = `rotate(${angleDiff(R3.camYaw, Math.atan2(dy, dx)) - Math.PI / 2}rad)`;
       return;
     }
     if (!G.objective) {
@@ -304,7 +318,7 @@ const UI = {
     const dx = G.objective.x - sh.x, dy = G.objective.y - sh.y;
     const d = Math.hypot(dx, dy);
     $('#obj-dist').textContent = d > SECTOR * 0.1 ? `${fmtNum(d / SECTOR, 1)} UA` : `${fmtInt(d * 10)} km`;
-    $('#obj-arrow').style.transform = `rotate(${Math.atan2(dy, dx)}rad)`;
+    $('#obj-arrow').style.transform = `rotate(${angleDiff(R3.camYaw, Math.atan2(dy, dx)) - Math.PI / 2}rad)`;
   },
 
   updatePrompt(sp) {
@@ -1054,7 +1068,7 @@ const UI = {
     $('#p-quality').textContent = Quality.label();
     $('#p-music').textContent = `Música: ${Audio2.musicOn ? 'ligada' : 'desligada'}`;
     $('#p-voice').textContent = `Voz do computador: ${Audio2.voiceOn ? 'ligada' : 'desligada'}`;
-    $('#p-seed').textContent = `Semente do universo: ${G.S.seed}`;
+    $('#p-seed').textContent = `Hash do universo: ${formatSeedHash(G.S.seed)} (${G.S.seed})`;
     $('#p-controls').innerHTML = this.controlsHtml();
   },
 
