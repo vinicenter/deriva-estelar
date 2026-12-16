@@ -1082,6 +1082,11 @@ const Surface = {
   baseDialog() {
     const s = G.surface, p = s.p;
     const buttons = [{ label: 'Subir pelo elevador', primary: true, action: () => this.boardElevator() }];
+    // Tarsa: Ilva espera na laje e a Casa Dorn tem salão na base
+    if (p.story === 'tarsa') {
+      buttons.push({ label: 'Falar com Ilva Brannam', action: () => setTimeout(() => Story.talkTo('Ilva Brannam'), 60) });
+      buttons.push({ label: 'Salão da Casa Dorn', action: () => setTimeout(() => Story.talkTo('Casimir Dorn'), 60) });
+    }
     if (p.civ >= 3 && this.cat) buttons.push({ label: 'Lançar pela catapulta', action: () => this.startCatapult() });
     buttons.push({ label: 'Decolar com a nave', action: () => this.board() });
     buttons.push({ label: 'Ficar em solo' });
@@ -1297,6 +1302,8 @@ const Surface = {
     if (Globe.group) Globe.dispose();
     Globe.feature = null;
     Sfx.setSilence(0);
+    if (this.era === 'passado') this.setEra('presente');
+    this.ghosts = null;
     Flora.dispose();
     if (this.scene) this.dispose();
     this.job = null;
@@ -1458,6 +1465,59 @@ const Surface = {
       this.liqMat.uniforms.uDepthC.value.set(cx, cy);
     }
     this.scatter(cx, cy);
+  },
+
+  // Figuras do eco (fantasmas azulados) ou da outra época (pessoas de verdade) em volta da Fenda
+  showGhosts(kind) {
+    const T = THREE;
+    if (this.ghosts) { this.fenda?.remove(this.ghosts); this.ghosts = null; }
+    if (!kind || !this.fenda) return;
+    const g = new T.Group();
+    const echo = kind === 'eco';
+    const mat = c => echo
+      ? new T.MeshBasicMaterial({ color: c, transparent: true, opacity: 0.45, blending: T.AdditiveBlending, depthWrite: false })
+      : new T.MeshStandardMaterial({ color: c, roughness: 0.8 });
+    const person = (x, z, c, h = 1.8, ry = 0) => {
+      const p = new T.Group();
+      const body = new T.Mesh(new T.CylinderGeometry(0.24 * h / 1.8, 0.3 * h / 1.8, h * 0.62, 10), mat(c));
+      body.position.y = h * 0.55;
+      const head = new T.Mesh(new T.SphereGeometry(0.13 * h, 12, 8), mat(c));
+      head.position.y = h * 0.95;
+      const coat = new T.Mesh(new T.CylinderGeometry(0.3 * h / 1.8, 0.42 * h / 1.8, h * 0.5, 10, 1, true), mat(c));
+      coat.position.y = h * 0.38;
+      p.add(body, head, coat);
+      p.position.set(x, 0, z);
+      p.rotation.y = ry;
+      p.scale.setScalar(3.2); // visível de longe: a Cratera é enorme
+      g.add(p);
+      return p;
+    };
+    if (echo) {
+      person(-6, 26, 0x8fd8ff);                 // Davi correndo para a Fenda
+      person(-14, 70, 0x6f86a8); person(4, 74, 0x6f86a8); // homens de casaco cinza
+      person(10, -22, 0xd8b0ff, 1.9, Math.PI);  // a figura com o casaco da Andorinha, do outro lado
+    } else {
+      person(-14, 18, 0x6e5a44);                // Davi, agora Tomas
+      person(12, 14, 0x2c3a5c, 1.85);           // Iara Senn, casaco da Andorinha
+      const fire = R3.sprite(0xff9a3c, 9, 0.9);
+      fire.position.set(-2, 2, 22);
+      g.add(fire);
+    }
+    g.userData.t0 = performance.now();
+    g.userData.echo = echo;
+    Post.linearize(g);
+    this.ghosts = g;
+    this.fenda.add(g);
+  },
+
+  // A outra época: Tarsa 40 anos antes, sem elevador nem cidade, luz mais velha
+  setEra(era) {
+    this.era = era;
+    const past = era === 'passado';
+    const c = R3.renderer && R3.renderer.domElement;
+    if (c) c.style.filter = past ? 'sepia(0.38) saturate(0.78) contrast(1.06) brightness(0.96)' : '';
+    for (const o of [this.tether, this.rideClimber, this.contentG]) if (o) o.visible = !past;
+    UI.toast(past ? 'Tarsa · 40 anos antes' : 'De volta ao presente', 'info');
   },
 
   // A Fenda no fundo da Cratera Calada: um rasgo vertical escuro com borda violeta que tremula
@@ -3251,7 +3311,17 @@ const Surface = {
       this.fenda.userData.mat.uniforms.time.value = realTime;
       const dC = Math.acos(clamp(this.v.copy(camPF).normalize().dot(fn), -1, 1)) * PR;
       Sfx.setSilence((1 - smooth(clamp((dC - 1300) / 1300, 0, 1))) * (1 - smooth(clamp((camAlt - this.craterH - 1500) / 2000, 0, 1))));
-      if (dC < 1500 && (s.phase === 'walk' || (s.agl ?? 999) < 250)) Story.once('crater', { planet: 'tarsa' });
+      const low = s.phase === 'walk' || (s.agl ?? 999) < 250;
+      if (dC < 1500 && low) Story.once('crater', { planet: 'tarsa' });
+      if (Story.step === 'eco' && dC < 350 && (s.phase === 'walk' || (s.agl ?? 999) < 150)) Story.once('echo');
+      if (Story.step === 'fenda' && dC < 170 && (s.phase === 'walk' || (s.agl ?? 999) < 90)) Story.once('enter_fenda');
+      // o eco some aos poucos e tremula; as pessoas da outra época ficam
+      if (this.ghosts && this.ghosts.userData.echo) {
+        const age = (performance.now() - this.ghosts.userData.t0) / 1000;
+        const k = Math.max(0, 1 - age / 40) * (0.75 + 0.25 * Math.sin(realTime * 9));
+        this.ghosts.traverse(o => { if (o.material) o.material.opacity = 0.45 * k; });
+        if (age > 40) this.showGhosts(null);
+      }
     }
     const day = clamp((Tr.x + Tr.y + Tr.z) / 3, 0, 1);
     this.dayK = day;

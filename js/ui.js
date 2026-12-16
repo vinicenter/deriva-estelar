@@ -807,11 +807,12 @@ const UI = {
       <div><b>${S.stats.samples || 0}</b><span>amostras de solo</span></div>`;
 
     if (f === 'caso') {
-      const n = (Story.st && Story.st.clues || []).length;
+      const n = Story.items().length;
       if (this.journalSel === null || this.journalSel >= n) this.journalSel = n ? 0 : -1;
       const h = Story.journalHtml(this.journalSel);
       $('#j-list').innerHTML = h.list;
       $('#j-detail').innerHTML = h.detail;
+      $('#cmb-go')?.addEventListener('click', e => Story.combine(e.currentTarget.dataset.a, $('#cmb-b').value));
       return;
     }
     if (f === 'missions') {
