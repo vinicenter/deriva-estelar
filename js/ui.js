@@ -578,7 +578,7 @@ const UI = {
       <div><dt><kbd>V</kbd></dt><dd>Motor de dobra (viagem dentro do sistema; freia sozinho ao chegar)</dd></div>
       <div><dt><kbd>B</kbd></dt><dd>Salto entre estrelas (destino: clique no mapa ou próximo monólito)</dd></div>
       <div><dt><kbd>F</kbd> · <kbd>X</kbd></dt><dd>Atracar na estação · ligar/desligar o assistente de voo</dd></div>
-      <div><dt>Voo no planeta</dt><dd>Desça abaixo de 45 km para entrar na atmosfera. <kbd>Espaço</kbd> sobe, <kbd>Q</kbd> desce, <kbd>F</kbd> pousa abaixo de 65 m; acima de 50 km volta ao espaço</dd></div>
+      <div><dt>Voo no planeta</dt><dd>Desça abaixo de 45 km para entrar na atmosfera. <kbd>Espaço</kbd> sobe, <kbd>Q</kbd> desce, <kbd>F</kbd> pousa abaixo de 65 m; <kbd>V</kbd> ou clique atira com o canhão de proa; acima de 50 km volta ao espaço</dd></div>
       <div><dt>Em solo</dt><dd><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> andar, <kbd>Shift</kbd> correr, <kbd>Espaço</kbd> pular / segure para Jetpack EVA, <kbd>E</kbd> coletar, <kbd>F</kbd> embarca</dd></div>
       <div><dt><kbd>M</kbd> · <kbd>K</kbd> · <kbd>J</kbd> · <kbd>T</kbd></dt><dd>Mapa · Missões · Diário · Alternar rastreio</dd></div>
       <div><dt><kbd>C</kbd></dt><dd>Câmera orbital ou de perseguição</dd></div>

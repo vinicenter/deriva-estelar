@@ -552,6 +552,7 @@ const Surface = {
       const n = this.elevNT, ref = Math.abs(n.y) > 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 1, 0);
       const e = new T.Vector3().crossVectors(ref, n).normalize(), th = 38000 / PR;
       Globe.feature = { n: n.clone().multiplyScalar(Math.cos(th)).addScaledVector(e, Math.sin(th)).normalize(), r: 1600 };
+      Globe.feature.east = e.clone().addScaledVector(Globe.feature.n, -e.dot(Globe.feature.n)).normalize();
       this.fenda = this.buildFenda();
       this.scene.add(this.fenda);
     }
@@ -692,6 +693,7 @@ const Surface = {
       this.contentG.parent?.remove(this.contentG);
     }
     s.samples = []; s.ruins = null; s.missionPod = null; s.fauna = []; s.fliers = [];
+    this.craterClues = null;
     this.fixedColliders = [{ x: 1e9, y: 1e9, r: 0 }];
     const H = this.spec.height, lv = this.level;
     const dry = (x, y, m = 1.2) => H(x, y) > lv + m;
@@ -1299,8 +1301,11 @@ const Surface = {
   leave() {
     Flight.active = false;
     Flight.releaseMouse();
+    Hunter.abort();
     if (Globe.group) Globe.dispose();
     Globe.feature = null;
+    Globe.storm = 0;
+    this.storm = 0;
     Sfx.setSilence(0);
     if (this.era === 'passado') this.setEra('presente');
     this.ghosts = null;
@@ -1357,7 +1362,7 @@ const Surface = {
     if (s.missionPod && !s.missionPod.done) return s.missionPod;
     let best = null, bd = Infinity;
     for (const m of s.samples) {
-      if (m.got) continue;
+      if (m.got || m.kind === 'clue') continue;
       const d = dist(x, y, m.x, m.y);
       if (d < bd) { bd = d; best = m; }
     }
@@ -1465,6 +1470,116 @@ const Surface = {
       this.liqMat.uniforms.uDepthC.value.set(cx, cy);
     }
     this.scatter(cx, cy);
+  },
+
+  // ---- Cratera Calada: pistas físicas no chão (achadas a pé com o scanner) e a trilha de pegadas ----
+  // Posições no referencial da cratera: leste = direção que vem da base do elevador
+  craterPoint(de, dn) {
+    const F = Globe.feature, n = F.n, e = F.east, nn = this.v3c || (this.v3c = new THREE.Vector3());
+    nn.crossVectors(n, e);
+    const d = n.clone().addScaledVector(e, de / PR).addScaledVector(nn, dn / PR).normalize();
+    return Globe.proj(d);
+  },
+
+  buildCraterClues(s) {
+    const T = THREE, H = this.spec.height;
+    const found = new Set((Story.st && Story.st.clues || []).map(c => c.id));
+    const g = new T.Group();
+    const dark = new T.MeshStandardMaterial({ color: 0x2a2420, roughness: 0.95 });
+    const metal = new T.MeshStandardMaterial({ color: 0x4a4e55, metalness: 0.7, roughness: 0.45 });
+    const at = (de, dn, lift = 0) => { const [x, y] = this.craterPoint(de, dn); return { x, y, h: H(x, y) + lift }; };
+    // trilha de pegadas: da borda leste até a Fenda, alternando pé esquerdo e direito
+    const pts = [];
+    for (let k = 0; k <= 920; k++) {
+      const t = k / 920, de = 1420 - t * 1300, dn = 60 * (1 - t) + Math.sin(t * 9) * 22 * (1 - t);
+      pts.push([de, dn + (k % 2 ? 0.22 : -0.22)]);
+    }
+    const prints = new T.InstancedMesh(new T.CylinderGeometry(0.15, 0.17, 0.05, 8).scale(1, 1, 2.3), new T.MeshStandardMaterial({ color: 0x1e1612, roughness: 1 }), pts.length);
+    const m4 = new T.Matrix4(), q = new T.Quaternion(), sc = new T.Vector3(1, 1, 1), pos = new T.Vector3(), up = new T.Vector3(0, 1, 0);
+    pts.forEach(([de, dn], i) => {
+      const p = at(de, dn);
+      p.h = this.groundAt(p.x, p.y) + 0.09; // acima da superfície desenhada (a malha de perto interpola diferente)
+      const nx = pts[Math.min(i + 2, pts.length - 1)];
+      const p2 = at(nx[0], nx[1]);
+      q.setFromAxisAngle(up, -Math.atan2(p2.y - p.y, p2.x - p.x) + Math.PI / 2);
+      prints.setMatrixAt(i, m4.compose(pos.set(p.x, p.h, p.y), q, sc));
+    });
+    g.add(prints);
+    // objetos de cada pista
+    const item = (id, label, de, dn, build) => {
+      const p = at(de, dn);
+      const prop = build(p);
+      g.add(prop);
+      if (found.has(id)) return;
+      const m = { kind: 'clue', story: id, label, x: p.x, y: p.y, got: false, prop };
+      const mg = new T.Group();
+      m.core = new T.Mesh(new T.OctahedronGeometry(0.22, 0), new T.MeshBasicMaterial({ color: 0xe8b04a }));
+      mg.add(m.core);
+      mg.add(R3.sprite(0xe8b04a, 1.6, 0.7));
+      m.group = mg;
+      g.add(mg);
+      s.samples.push(m);
+    };
+    item('pouso', 'Marcas de pouso', 1480, 180, p => {
+      const o = new T.Group();
+      for (const [dx, dy] of [[-3.2, -2], [3.2, -2], [0, 3.6]]) {
+        const d = new T.Mesh(new T.CylinderGeometry(1.6, 1.9, 0.3, 16), dark);
+        d.position.set(p.x + dx, H(p.x + dx, p.y + dy) - 0.1, p.y + dy);
+        o.add(d);
+      }
+      const skid = new T.Mesh(new T.BoxGeometry(14, 0.12, 0.8), dark);
+      skid.position.set(p.x - 9, H(p.x - 9, p.y) + 0.02, p.y);
+      o.add(skid);
+      return o;
+    });
+    item('emblema', 'Lasca de casco', 1530, 262, p => {
+      const o = new T.Group();
+      const shard = new T.Mesh(new T.BoxGeometry(1.8, 0.08, 1.1), metal);
+      shard.position.set(p.x, p.h + 0.25, p.y);
+      shard.rotation.set(0.5, 0.8, 0.3);
+      const crest = new T.Mesh(new T.CircleGeometry(0.28, 12), new T.MeshStandardMaterial({ color: 0x8a6a2a, emissive: 0x3a2a08, metalness: 0.6 }));
+      crest.position.set(0, 0.05, 0);
+      crest.rotation.x = -Math.PI / 2;
+      shard.add(crest);
+      o.add(shard);
+      return o;
+    });
+    item('radio', 'Rádio de salineiro', 1380, -120, p => {
+      const o = new T.Group();
+      const box = new T.Mesh(new T.BoxGeometry(0.45, 0.25, 0.3), new T.MeshStandardMaterial({ color: 0x6a5a40, roughness: 0.8 }));
+      box.position.set(p.x, p.h + 0.12, p.y);
+      box.rotation.y = 0.7;
+      const ant = new T.Mesh(new T.CylinderGeometry(0.01, 0.01, 0.6, 4), metal);
+      ant.position.set(0.15, 0.4, 0);
+      ant.rotation.z = 0.3;
+      box.add(ant);
+      const led = new T.Mesh(new T.SphereGeometry(0.035, 6, 4), new T.MeshBasicMaterial({ color: 0xff3020 }));
+      led.position.set(-0.12, 0.14, 0.16);
+      box.add(led);
+      o.userData.led = led;
+      o.add(box);
+      this.radioLed = led;
+      return o;
+    });
+    item('bota', 'Bota de salineiro', 650, 30, p => {
+      const o = new T.Group();
+      const leg = new T.Mesh(new T.CylinderGeometry(0.11, 0.12, 0.32, 10), new T.MeshStandardMaterial({ color: 0x3a3028, roughness: 0.9 }));
+      leg.position.set(p.x, p.h + 0.16, p.y);
+      leg.rotation.z = 1.35;
+      const foot = new T.Mesh(new T.BoxGeometry(0.3, 0.1, 0.13), leg.material);
+      foot.position.set(0.12, -0.1, 0);
+      leg.add(foot);
+      const cr = new T.Mesh(new T.OctahedronGeometry(0.09, 0), new T.MeshStandardMaterial({ color: 0x1a0a2a, emissive: 0x6a3aff, emissiveIntensity: 1.4 }));
+      cr.position.set(0, 0.17, 0);
+      cr.scale.set(1, 1.8, 1);
+      leg.add(cr);
+      o.add(leg);
+      return o;
+    });
+    Post.linearize(g);
+    this.curveScene(g);
+    this.contentG.add(g);
+    this.craterClues = g;
   },
 
   // Figuras do eco (fantasmas azulados) ou da outra época (pessoas de verdade) em volta da Fenda
@@ -2589,6 +2704,9 @@ const Surface = {
       s.pitchOv = Math.abs(s.pitchOv) < 0.02 ? 0 : s.pitchOv * Math.exp(-dt * 5);
     }
 
+    // caçada da Casa Dorn (Tarsa, depois da confissão de Varga)
+    Hunter.maybeStart(s);
+    if (Hunter.on) Hunter.update(dt);
     if (s.phase === 'flight') { s.flightT += dt; Flight.update(dt); return; }
     if (s.phase === 'descent' || s.phase === 'liftoff') { this.updateGear(dt); return; }
     if (s.phase === 'elevator') { this.updateElevator(dt); return; }
@@ -2936,6 +3054,12 @@ const Surface = {
     const S = G.S, s = G.surface, p = s.p;
     m.got = true;
     m.group.visible = false;
+    if (m.kind === 'clue') {
+      if (m.prop) m.prop.userData.found = true;
+      Sfx.discovery();
+      Story.sync('found', { id: m.story });
+      return;
+    }
     (S.samples[p.id] ||= [])[i] = 1;
     S.stats.samples = (S.stats.samples || 0) + 1;
     const rankBonus = 1 + guildRank(S.rep || 0).dataBonus;
@@ -3311,6 +3435,14 @@ const Surface = {
       this.fenda.userData.mat.uniforms.time.value = realTime;
       const dC = Math.acos(clamp(this.v.copy(camPF).normalize().dot(fn), -1, 1)) * PR;
       Sfx.setSilence((1 - smooth(clamp((dC - 1300) / 1300, 0, 1))) * (1 - smooth(clamp((camAlt - this.craterH - 1500) / 2000, 0, 1))));
+      const after = ['cratera', 'guilda', 'ilva2', 'eco', 'outro_lado', 'fenda'];
+      if (Globe.locked && !this.craterClues && this.contentG && Story.step && after.includes(Story.step)) this.buildCraterClues(s);
+      if (this.radioLed) this.radioLed.visible = Math.sin(realTime * 6) > 0;
+      // tempestade de sal na primeira descida à Cratera: o ar enche de poeira até achar as marcas de pouso
+      const stormOn = Story.step === 'cratera' && dC < 7000 && !(Story.st.clues || []).some(c => c.id === 'pouso');
+      this.storm = (this.storm || 0) + ((stormOn ? 1 : 0) - (this.storm || 0)) * Math.min(1, dt * 0.35);
+      Globe.storm = this.storm;
+      if (this.storm > 0.05) Sfx.setWind(Math.max(0.15, this.storm * 0.75));
       const low = s.phase === 'walk' || (s.agl ?? 999) < 250;
       if (dC < 1500 && low) Story.once('crater', { planet: 'tarsa' });
       if (Story.step === 'eco' && dC < 350 && (s.phase === 'walk' || (s.agl ?? 999) < 150)) Story.once('echo');
@@ -3349,6 +3481,7 @@ const Surface = {
     Globe.update(cam, realTime, Globe.locked ? inner : null);
     // o olho se acostuma com a cor da estrela: sol amarelado não deixa o céu verde
     const wb = s.p.star.type.blackhole ? null : (this.wb = Post.wbFor(Globe.sunLin, this.wb));
+    Hunter.render();
     Post.render(this.scene, cam, Globe.atmoUniforms(), {
       exposure: 1 + (1 - day) * 2.4, bloom: 0.32, heat: flying ? s.heat || 0 : 0, time: realTime, wb,
     });
@@ -3417,6 +3550,7 @@ const Surface = {
     };
     const walking = s.phase === 'walk';
     if (s.phase === 'flight') Flight.drawHud(x, W, H, dpr, cam, time);
+    Hunter.drawHud(x, W, H, dpr, cam);
     if (walking || (s.phase === 'flight' && Globe.locked)) {
       const fx = walking ? s.x : s.shipX, fy = walking ? s.y : s.shipY;
       x.textAlign = 'center';
@@ -3461,10 +3595,12 @@ const Surface = {
       }
       const tags = { geo: 'AMOSTRA', bio: 'AMOSTRA BIO', relic: 'RELÍQUIA' };
       const cols = { geo: 'rgba(111,227,255,0.95)', bio: 'rgba(123,227,160,0.95)', relic: 'rgba(180,140,255,0.95)' };
+      tags.clue = 'ALGO NO CHÃO'; cols.clue = 'rgba(232,176,74,0.95)';
       s.samples.forEach((m, i) => {
         if (m.got) return;
         const d = dist(fx, fy, m.x, m.y);
-        const p = marker(m.x, this.groundAt(m.x, m.y) + 2.2, m.y, `${d < 30 ? m.label.toUpperCase() : tags[m.kind]} · ${fmtInt(d)} M`, cols[m.kind], true);
+        if (m.kind === 'clue' && d > 45) return; // pista se acha andando, não pela bússola
+        const p = marker(m.x, this.groundAt(m.x, m.y) + 2.2, m.y, `${d < 12 || m.kind !== 'clue' ? m.label.toUpperCase() : tags[m.kind]} · ${fmtInt(d)} M`, cols[m.kind], m.kind !== 'clue');
         if (p && walking && i === s.collectI && s.collectP > 0) {
           x.strokeStyle = cols[m.kind];
           x.lineWidth = 3 * dpr;

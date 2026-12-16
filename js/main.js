@@ -309,6 +309,7 @@ function boot(data) {
   Remote.init();
   Cloud.init(); // servidor no Cloudflare Workers: save, universo vivo e memória dos personagens
   Surface.bind(canvas);
+  Hunter.bind(canvas);
   if (data && data.save) startGame(data.save, false);
   else showTitle();
   requestAnimationFrame(frame);

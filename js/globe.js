@@ -674,7 +674,8 @@ const Globe = {
   atmoUniforms() {
     const A = this.atmo;
     return {
-      planetC: this.planetC, R: PR, Ra: PR + ATMO_H, betaR: A.betaR, betaM: A.betaM, mieTint: A.mieTint,
+      // tempestade de sal (Globe.storm 0..1): muito mais poeira no ar, a visão cai para poucas centenas de metros
+      planetC: this.planetC, R: PR, Ra: PR + ATMO_H, betaR: A.betaR, betaM: A.betaM * (1 + (this.storm || 0) * 140), mieTint: A.mieTint,
       HR: A.HR, HM: A.HM, mieG: A.mieG, sunDir: this.sunD,
       sunRad: [this.sunRad.r, this.sunRad.g, this.sunRad.b], sunCos: 0.99985, density: A.density,
     };
