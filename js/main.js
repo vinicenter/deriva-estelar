@@ -282,6 +282,7 @@ function frame(now) {
   Fade.flush(canvas, $('#overlay'));
   Audio2.update(dt);
   Remote.update(dt);
+  Story.tick(dt);
   UI.update(dt);
   if (G.modal === 'map') UI.drawMap();
 }

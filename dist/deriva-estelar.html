@@ -817,6 +817,16 @@ em.life { font-style: normal; font-family: var(--f-mono); font-size: 0.62rem; te
 .npc-in { flex: 1; min-width: 0; background: rgba(8, 12, 20, 0.85); border: 1px solid rgba(140, 170, 210, 0.35); color: inherit; padding: 8px 10px; border-radius: 6px; font: inherit; }
 .npc-in:focus { outline: none; border-color: rgba(255, 190, 90, 0.7); }
 
+/* Cenas da história */
+#dialog[data-tone="story"] .panel { border-color: rgba(232, 176, 74, 0.55); box-shadow: 0 0 40px rgba(232, 176, 74, 0.12); }
+#dialog[data-tone="story"] .kicker { color: #e8b04a; }
+.ev-box { margin-top: 12px; }
+.ev-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.ev-btn.ded { border-color: rgba(180, 140, 255, 0.6); }
+.combine { margin: 14px 0; }
+.combine-row { display: flex; gap: 8px; margin-top: 6px; }
+.combine-row select { flex: 1; min-width: 0; background: rgba(8, 12, 20, 0.85); color: inherit; border: 1px solid rgba(140, 170, 210, 0.35); border-radius: 6px; padding: 6px 8px; font: inherit; }
+
 </style>
 <canvas id="game" aria-label="Espaço profundo"></canvas>
 <canvas id="overlay" aria-hidden="true"></canvas>
@@ -954,6 +964,7 @@ em.life { font-style: normal; font-family: var(--f-mono); font-size: 0.62rem; te
     <div class="j-stats" id="j-stats"></div>
     <nav class="tabs" id="j-tabs">
       <button data-f="all" class="on">Tudo</button>
+      <button data-f="caso">Caso</button>
       <button data-f="missions">Missões</button>
       <button data-f="planet">Planetas</button>
       <button data-f="star">Estrelas</button>
@@ -1611,6 +1622,15 @@ const Sfx = {
     if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.55, this.ctx.currentTime, 0.05);
   },
 
+  // A Cratera Calada engole o som: k = 0 (normal) a 1 (quase mudo)
+  setSilence(k) {
+    if (!this.master || this.muted) return;
+    k = clamp(k, 0, 1);
+    if (Math.abs(k - (this.silence || 0)) < 0.01) return;
+    this.silence = k;
+    this.master.gain.setTargetAtTime(0.55 * (1 - k * 0.94), this.ctx.currentTime, 0.4);
+  },
+
   setEngine(level, boost) {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
@@ -2214,6 +2234,8 @@ class World {
           moons,
           x: 0, y: 0,
         };
+        // Tarsa: o mundo de sal e rocha vermelha do sistema inicial, onde começa "A Cratera Calada"
+        if (isHome && typeKey === 'desertico') { p.name = 'Tarsa'; p.story = 'tarsa'; }
         // Civilização (gerador separado: não altera o resto do universo nem saves antigos)
         {
           const cr = makeRng(hash32(this.seed, sx, sy, 900 + i));
@@ -2231,6 +2253,7 @@ class World {
             p.civName = `${kinds[civ - 1]} de ${genName(cr)}`;
           }
         }
+        if (p.story === 'tarsa') { p.civ = 2; p.civName = 'Casas de Tarsa'; }
         sec.planets.push(p);
         orbit += isHome ? 400 : (typeKey === 'gasoso' ? 560 : 420) + rng.range(0, 200);
       }
@@ -6585,15 +6608,17 @@ const Globe = {
   makeMacro(base, liquid) {
     const smp = this.makeSampler();
     this.sampler = smp;
-    if (!smp) return base;
     const mtn = this.makeMountains(liquid);
+    // mapa ainda carregando: sem continentes, mas a cratera da história existe do mesmo jeito
+    if (!smp) return this.feature ? (x, y) => { const cr = mtn.crater(x, y); return base(x, y) * (1 - 0.85 * mtn.floor) + cr; } : base;
     return (x, y) => {
       // o mapa tem ~1,5 km por pixel: sem ruído, a costa vira escada de pixels
       const a = smp(x, y, 3) / 255 + mtn.coast(x, y);
       let m;
       if (liquid) m = a < 0.18 ? (a / 0.18 - 1) * 150 - 8 : ((a - 0.18) / 0.82) * 230 + 4;
       else m = (a - 0.5) * 240;
-      return m + mtn(x, y, a) + base(x, y) * 0.55;
+      const cr = mtn.crater(x, y);
+      return m + mtn(x, y, a) + cr + base(x, y) * 0.55 * (1 - 0.85 * mtn.floor);
     };
   },
 
@@ -6628,6 +6653,21 @@ const Globe = {
       const w = (N.noise3(v.x * kWarp, v.y * kWarp, v.z * kWarp) - 0.5) * 1.6;
       const rr = N.ridged(v.x * kRid + w, v.y * kRid - w, v.z * kRid + w * 0.5, 5);
       return Math.pow(rr, 2.4) * amp * 1.5 * mask;
+    };
+    // Cratera de história (Globe.feature, direção no referencial do planeta): bacia com borda alta
+    const feat = this.feature;
+    const cm = feat ? feat.n.clone().applyQuaternion(qi) : null;
+    f.floor = 0; // 1 no fundo plano da cratera (sem dunas), 0 fora
+    f.crater = (x, y) => {
+      f.floor = 0;
+      if (!cm) return 0;
+      at(x, y);
+      const d = Math.acos(clamp(v.x * cm.x + v.y * cm.y + v.z * cm.z, -1, 1)) * PR;
+      const t = d / feat.r;
+      if (t > 1.8) return 0;
+      f.floor = 1 - smooth(clamp((t - 0.5) / 0.45, 0, 1));
+      const bowl = t < 1 ? -240 * Math.pow(1 - t * t, 1.2) : 0;
+      return bowl + 90 * Math.exp(-(((t - 1) / 0.2) ** 2));
     };
     f.coast = (x, y) => {
       at(x, y);
@@ -10702,7 +10742,7 @@ function terrainSpec(p) {
 // encostas, relevo fino por derivadas e água que reflete o céu. Tudo no pixel, sem custo de geometria.
 const GROUND_DETAIL_GLSL = GLSL_NOISE + `
 uniform vec3 uSky; uniform vec3 uRock; uniform vec3 uDeep; uniform float uWater;
-uniform vec3 uTintA; uniform vec3 uTintB; uniform vec3 uCity; uniform float uDune; uniform float uDuneK;
+uniform vec3 uTintA; uniform vec3 uTintB; uniform vec3 uCity; uniform float uDune; uniform float uDuneK; uniform vec3 uCrater;
 varying float vWet; varying vec3 vUpV; varying float vHgt;
 float gN(vec2 p) { return vnoise(vec3(mod(p, 256.0), 0.5)); }
 float gWet = 0.0;
@@ -10751,6 +10791,20 @@ void groundDetail(inout vec3 n, inout vec3 alb) {
       alb = mix(alb, urb, cityK);
     }
   }
+  // Cratera Calada: fundo de crosta de sal rachada, paredes escurecidas, borda clara
+  float cFloor = 0.0;
+  if (uCrater.z > 0.0) {
+    float ct = length(vFlat - uCrater.xy) / uCrater.z;
+    if (ct < 1.5) {
+      cFloor = 1.0 - smoothstep(0.45, 0.68, ct);
+      float wall = smoothstep(0.45, 0.68, ct) * (1.0 - smoothstep(0.92, 1.12, ct));
+      float cell = abs(gN(vFlat / 14.0) - gN(vFlat / 14.0 + 31.0));
+      float crack = 1.0 - smoothstep(0.02, 0.06 + px * 0.004, cell);
+      vec3 salt = vec3(0.4, 0.38, 0.35) * (0.9 + v * 0.6);
+      alb = mix(alb, mix(salt, salt * 0.35, crack * 0.8), cFloor * dry);
+      alb = mix(alb, alb * vec3(0.5, 0.4, 0.38), wall * 0.75);
+    }
+  }
   float up = dot(n, normalize(vUpV));
   float rockK = smoothstep(0.88, 0.7, up) * (1.0 - gWet);
   // penhasco: camadas de sedimento pela altura, onduladas, com frestas escuras
@@ -10770,7 +10824,7 @@ void groundDetail(inout vec3 n, inout vec3 alb) {
     float ph = vFlat.x * 0.075 + vFlat.y * 0.025 + gN(vFlat * 0.0023) * 9.5;
     float sn = sin(ph);
     float fd = 1.0 - smoothstep(0.05, 0.18, px / 80.0);
-    hb += (1.0 - sqrt(sn * sn + 0.05)) * 7.5 * fd * uDune * uDuneK * dry;
+    hb += (1.0 - sqrt(sn * sn + 0.05)) * 7.5 * fd * uDune * uDuneK * dry * (1.0 - cFloor);
   }
   // grão fino (só no ladrilho de perto): pedrisco e ondulações de 8 m a 0,6 m, somem antes de serrilhar
   if (uDuneK < 0.5) {
@@ -10945,6 +10999,17 @@ const Surface = {
     Globe.build(this.scene, s.p, s.d, arr);
     Flight.arrive(s, arr);
     this.elevNT = arr.nT ? arr.nT.clone().normalize() : null;
+    // Tarsa: a Cratera Calada fica 38 km a leste da base do elevador (direção fixa no planeta)
+    Globe.feature = null;
+    this.fenda = null;
+    this.craterH = -200;
+    if (s.p.story === 'tarsa' && this.elevNT) {
+      const n = this.elevNT, ref = Math.abs(n.y) > 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 1, 0);
+      const e = new T.Vector3().crossVectors(ref, n).normalize(), th = 38000 / PR;
+      Globe.feature = { n: n.clone().multiplyScalar(Math.cos(th)).addScaledVector(e, Math.sin(th)).normalize(), r: 1600 };
+      this.fenda = this.buildFenda();
+      this.scene.add(this.fenda);
+    }
     this.atBase = false;
     this.tether = null;
     this.cityNight = null;
@@ -11016,6 +11081,12 @@ const Surface = {
       };
     }
     this.placeContent(s);
+    if (Globe.feature) {
+      const [cx, cy] = Globe.proj(Globe.feature.n);
+      this.craterH = this.spec.height(cx, cy);
+      this.ensureGroundU().uCrater.value.set(cx, cy, Globe.feature.r);
+    }
+    if (this.atBase && s.p.story === 'tarsa') Story.once('arrive_base', { planet: 'tarsa' });
     this.job = null;
     this.hs = null;
     this.gcx = this.gcy = 1e9;
@@ -11214,6 +11285,7 @@ const Surface = {
       uWater: { value: liq && liq.kind === 'water' ? 1 : 0.15 },
       uTintA: { value: new T.Vector3(...TA) }, uTintB: { value: lin(TB) },
       uCity: { value: new T.Vector3(0, 0, 0) },
+      uCrater: { value: new T.Vector3(0, 0, 0) },
       uDune: { value: k === 'desertico' ? 1 : 0 },
     });
   },
@@ -11292,7 +11364,7 @@ const Surface = {
           .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n  groundDetail(normal, diffuseColor.rgb);')
           .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n  totalEmissiveRadiance += waterSky(normal);');
       };
-      mat.customProgramCacheKey = () => 'ring12';
+      mat.customProgramCacheKey = () => 'ring14';
       const mesh = new T.Mesh(g, mat);
       mesh.frustumCulled = false;
       mesh.visible = false;
@@ -11465,6 +11537,11 @@ const Surface = {
   baseDialog() {
     const s = G.surface, p = s.p;
     const buttons = [{ label: 'Subir pelo elevador', primary: true, action: () => this.boardElevator() }];
+    // Tarsa: Ilva espera na laje e a Casa Dorn tem salão na base
+    if (p.story === 'tarsa') {
+      buttons.push({ label: 'Falar com Ilva Brannam', action: () => setTimeout(() => Story.talkTo('Ilva Brannam'), 60) });
+      buttons.push({ label: 'Salão da Casa Dorn', action: () => setTimeout(() => Story.talkTo('Casimir Dorn'), 60) });
+    }
     if (p.civ >= 3 && this.cat) buttons.push({ label: 'Lançar pela catapulta', action: () => this.startCatapult() });
     buttons.push({ label: 'Decolar com a nave', action: () => this.board() });
     buttons.push({ label: 'Ficar em solo' });
@@ -11678,6 +11755,10 @@ const Surface = {
     Flight.active = false;
     Flight.releaseMouse();
     if (Globe.group) Globe.dispose();
+    Globe.feature = null;
+    Sfx.setSilence(0);
+    if (this.era === 'passado') this.setEra('presente');
+    this.ghosts = null;
     Flora.dispose();
     if (this.scene) this.dispose();
     this.job = null;
@@ -11839,6 +11920,92 @@ const Surface = {
       this.liqMat.uniforms.uDepthC.value.set(cx, cy);
     }
     this.scatter(cx, cy);
+  },
+
+  // Figuras do eco (fantasmas azulados) ou da outra época (pessoas de verdade) em volta da Fenda
+  showGhosts(kind) {
+    const T = THREE;
+    if (this.ghosts) { this.fenda?.remove(this.ghosts); this.ghosts = null; }
+    if (!kind || !this.fenda) return;
+    const g = new T.Group();
+    const echo = kind === 'eco';
+    const mat = c => echo
+      ? new T.MeshBasicMaterial({ color: c, transparent: true, opacity: 0.45, blending: T.AdditiveBlending, depthWrite: false })
+      : new T.MeshStandardMaterial({ color: c, roughness: 0.8 });
+    const person = (x, z, c, h = 1.8, ry = 0) => {
+      const p = new T.Group();
+      const body = new T.Mesh(new T.CylinderGeometry(0.24 * h / 1.8, 0.3 * h / 1.8, h * 0.62, 10), mat(c));
+      body.position.y = h * 0.55;
+      const head = new T.Mesh(new T.SphereGeometry(0.13 * h, 12, 8), mat(c));
+      head.position.y = h * 0.95;
+      const coat = new T.Mesh(new T.CylinderGeometry(0.3 * h / 1.8, 0.42 * h / 1.8, h * 0.5, 10, 1, true), mat(c));
+      coat.position.y = h * 0.38;
+      p.add(body, head, coat);
+      p.position.set(x, 0, z);
+      p.rotation.y = ry;
+      p.scale.setScalar(3.2); // visível de longe: a Cratera é enorme
+      g.add(p);
+      return p;
+    };
+    if (echo) {
+      person(-6, 26, 0x8fd8ff);                 // Davi correndo para a Fenda
+      person(-14, 70, 0x6f86a8); person(4, 74, 0x6f86a8); // homens de casaco cinza
+      person(10, -22, 0xd8b0ff, 1.9, Math.PI);  // a figura com o casaco da Andorinha, do outro lado
+    } else {
+      person(-14, 18, 0x6e5a44);                // Davi, agora Tomas
+      person(12, 14, 0x2c3a5c, 1.85);           // Iara Senn, casaco da Andorinha
+      const fire = R3.sprite(0xff9a3c, 9, 0.9);
+      fire.position.set(-2, 2, 22);
+      g.add(fire);
+    }
+    g.userData.t0 = performance.now();
+    g.userData.echo = echo;
+    Post.linearize(g);
+    this.ghosts = g;
+    this.fenda.add(g);
+  },
+
+  // A outra época: Tarsa 40 anos antes, sem elevador nem cidade, luz mais velha
+  setEra(era) {
+    this.era = era;
+    const past = era === 'passado';
+    const c = R3.renderer && R3.renderer.domElement;
+    if (c) c.style.filter = past ? 'sepia(0.38) saturate(0.78) contrast(1.06) brightness(0.96)' : '';
+    for (const o of [this.tether, this.rideClimber, this.contentG]) if (o) o.visible = !past;
+    UI.toast(past ? 'Tarsa · 40 anos antes' : 'De volta ao presente', 'info');
+  },
+
+  // A Fenda no fundo da Cratera Calada: um rasgo vertical escuro com borda violeta que tremula
+  buildFenda() {
+    const T = THREE, g = new T.Group();
+    const m = new T.ShaderMaterial({
+      uniforms: { time: { value: 0 } },
+      vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: `uniform float time; varying vec2 vUv;
+        void main() {
+          float x = abs(vUv.x - 0.5) * 2.0, y = vUv.y;
+          float wob = sin(y * 23.0 + time * 1.3) * 0.02 + sin(y * 7.0 - time * 0.7) * 0.03;
+          float w = 0.34 * (1.0 - pow(abs(y * 2.0 - 1.0), 2.5)) + wob;
+          if (w <= 0.0) discard;
+          float core = 1.0 - smoothstep(w * 0.5, w, x);
+          float edge = (1.0 - smoothstep(w, w * 2.4, x)) - core;
+          float a = clamp(core * 0.95 + edge * 0.7, 0.0, 1.0);
+          if (a < 0.01) discard;
+          vec3 col = mix(vec3(0.5, 0.32, 1.0) * (2.2 + sin(time * 3.0 + y * 9.0) * 0.6) * edge, vec3(0.004, 0.0, 0.01), core);
+          gl_FragColor = vec4(col, a);
+        }`,
+      transparent: true, depthWrite: false, side: T.DoubleSide,
+    });
+    m.userData.lin = true;
+    for (const r of [0, Math.PI / 2]) {
+      const p = new T.Mesh(new T.PlaneGeometry(80, 320), m);
+      p.position.y = 150;
+      p.rotation.y = r;
+      p.frustumCulled = false;
+      g.add(p);
+    }
+    g.userData.mat = m;
+    return g;
   },
 
   // Profundidade da água sobre o terreno de perto (0..8 m em 0..255), para a espuma e o raso
@@ -12205,7 +12372,7 @@ const Surface = {
   }`)
           .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n  groundDetail(normal, diffuseColor.rgb);');
       };
-      tm.customProgramCacheKey = () => 'tileG8';
+      tm.customProgramCacheKey = () => 'tileG10';
     }
     scene.add(this.terrain);
 
@@ -13592,6 +13759,25 @@ const Surface = {
     const camPF = Globe.fromDisplay(cam.position, this.tmpP);
     const Tr = Globe.sunTransmit(camPF, this.tmpT);
     const camAlt = camPF.length() - PR;
+    if (Globe.feature && this.fenda) {
+      const fn = Globe.feature.n;
+      Globe.toDisplay(this.v.copy(fn).multiplyScalar(PR + this.craterH - 4), this.fenda.position);
+      this.fenda.quaternion.setFromUnitVectors(this.v2.set(0, 1, 0), Globe.dirToDisplay(fn, this.v));
+      this.fenda.userData.mat.uniforms.time.value = realTime;
+      const dC = Math.acos(clamp(this.v.copy(camPF).normalize().dot(fn), -1, 1)) * PR;
+      Sfx.setSilence((1 - smooth(clamp((dC - 1300) / 1300, 0, 1))) * (1 - smooth(clamp((camAlt - this.craterH - 1500) / 2000, 0, 1))));
+      const low = s.phase === 'walk' || (s.agl ?? 999) < 250;
+      if (dC < 1500 && low) Story.once('crater', { planet: 'tarsa' });
+      if (Story.step === 'eco' && dC < 350 && (s.phase === 'walk' || (s.agl ?? 999) < 150)) Story.once('echo');
+      if (Story.step === 'fenda' && dC < 170 && (s.phase === 'walk' || (s.agl ?? 999) < 90)) Story.once('enter_fenda');
+      // o eco some aos poucos e tremula; as pessoas da outra época ficam
+      if (this.ghosts && this.ghosts.userData.echo) {
+        const age = (performance.now() - this.ghosts.userData.t0) / 1000;
+        const k = Math.max(0, 1 - age / 40) * (0.75 + 0.25 * Math.sin(realTime * 9));
+        this.ghosts.traverse(o => { if (o.material) o.material.opacity = 0.45 * k; });
+        if (age > 40) this.showGhosts(null);
+      }
+    }
     const day = clamp((Tr.x + Tr.y + Tr.z) / 3, 0, 1);
     this.dayK = day;
     const SL = Globe.sunLin;
@@ -13723,6 +13909,11 @@ const Surface = {
         x.restore();
         return null;
       };
+      if (Globe.feature && s.p.story === 'tarsa') {
+        const [cx, cy] = Globe.proj(Globe.feature.n), d = dist(fx, fy, cx, cy);
+        const want = Story.poi === 'cratera';
+        if (want || d < 8000) marker(cx, this.groundAt(cx, cy) + 90, cy, `CRATERA CALADA · ${d > 1000 ? `${fmtNum(d / 1000, 1)} KM` : `${fmtInt(d)} M`}`, 'rgba(232,176,74,0.95)', want);
+      }
       const tags = { geo: 'AMOSTRA', bio: 'AMOSTRA BIO', relic: 'RELÍQUIA' };
       const cols = { geo: 'rgba(111,227,255,0.95)', bio: 'rgba(123,227,160,0.95)', relic: 'rgba(180,140,255,0.95)' };
       s.samples.forEach((m, i) => {
@@ -13839,6 +14030,7 @@ const Cloud = {
     if (!this.on) return;
     this.identity();
     window.addEventListener('pagehide', () => this.flush(true));
+    if (G.mode === 'play') Story.sync();
     // Navegador sem save (TV reinstalada, outro aparelho com o mesmo jogador): traz o do servidor
     if (!readSave()) {
       const r = await this.req('GET', '/api/player/save');
@@ -13978,6 +14170,227 @@ const Mind = {
     } finally {
       this.busy = false;
     }
+  },
+};
+
+</script>
+<script>
+'use strict';
+// História (lado do jogo): o servidor (worker/src/story.js) guarda a trama, o passo do jogador e as pistas.
+// Aqui só se mostram as cenas que ele manda, o objetivo no HUD, as pistas no diário e os marcadores,
+// e se avisam os acontecimentos (pousou na base de Tarsa, chegou à Cratera...). Sem servidor, não há história.
+
+const Story = {
+  st: null,
+  shown: new Set(),
+  sent: new Set(),
+  wait: 0,
+
+  get objective() { return this.st && this.st.objective; },
+  get poi() { return this.st && this.st.poi; },
+  get step() { return this.st && this.st.step; },
+
+  async sync(kind = 'sync', data = {}) {
+    if (!Cloud.on) return null;
+    const r = await Cloud.req('POST', '/api/player/story', { kind, data });
+    if (r) this.apply(r);
+    return r;
+  },
+
+  // Acontecimento que só precisa ser mandado uma vez por sessão (ex.: chegou à Cratera)
+  once(kind, data = {}) {
+    const k = `${kind}:${JSON.stringify(data)}`;
+    if (this.sent.has(k)) return;
+    this.sent.add(k);
+    this.sync(kind, data);
+  },
+
+  reset() {
+    this.st = null;
+    this.shown.clear();
+    this.sent.clear();
+  },
+
+  apply(r) {
+    this.st = r;
+    for (const t of r.toasts || []) UI.toast(t, 'ok');
+    // efeito da escolha final: créditos, reputação e o universo da região ficam sabendo
+    if (r.effects && G.S) {
+      G.S.credits += r.effects.credits || 0;
+      Cloud.event(r.effects.text, r.effects.faction);
+      if (r.effects.rep) Cloud.req('POST', '/api/player/rep', { f: r.effects.faction, d: r.effects.rep });
+      UI.toast(`+${fmtInt(r.effects.credits || 0)} créditos · reputação: ${r.effects.faction}`, 'ok');
+      writeSave();
+    }
+    if (UI.journalFilter === 'caso' && G.modal === 'journal') UI.renderJournal();
+  },
+
+  // Chamado a cada quadro: abre a próxima cena quando o jogador está livre (sem janela, sem transição)
+  tick(dt) {
+    if (!this.st || G.mode !== 'play' || G.modal || G.transit) return;
+    this.wait -= dt;
+    if (this.wait > 0) return;
+    const sc = (this.st.scenes || []).find(s => !this.shown.has(s.id));
+    if (sc) this.showScene(sc);
+  },
+
+  showScene(sc) {
+    this.shown.add(sc.id);
+    if (sc.echo && G.surface) Surface.showGhosts('eco');
+    if (sc.past && G.surface) { Surface.setEra('passado'); Surface.showGhosts('passado'); }
+    if (sc.choices) {
+      let chosen = false;
+      UI.dialog({
+        kicker: sc.kicker || 'A Cratera Calada', title: sc.title || '', tone: 'story',
+        body: sc.body.map(p => `<p class="lore">${escapeHtml(p)}</p>`).join(''),
+        buttons: sc.choices.map((c, i) => ({ label: c.label, primary: i === 0, action: () => { chosen = true; this.choose(c.id); } })),
+        onClose: () => { if (!chosen) { this.shown.delete(sc.id); this.wait = 4; } },
+      });
+      Sfx.discovery();
+      return;
+    }
+    const chat = sc.chat && sc.npc ? `
+      <div class="npc-chat">
+        <div class="npc-log"></div>
+        <form class="npc-form"><input class="npc-in" maxlength="200" autocomplete="off" placeholder="Pergunte algo a ${escapeHtml(sc.npc.split(' ')[0])}…"><button class="btn" type="submit">Falar</button></form>
+      </div>` : '';
+    UI.dialog({
+      kicker: sc.kicker || 'A Cratera Calada', title: sc.title || '', tone: 'story',
+      body: sc.body.map(p => `<p class="lore">${escapeHtml(p)}</p>`).join('') + chat,
+      buttons: [{ label: 'Continuar', primary: true }],
+      onClose: () => { this.sync('scene_seen', { scene: sc.id }); this.wait = 1.5; },
+    });
+    if (chat) this.bindChat(sc.npc);
+    Sfx.discovery();
+  },
+
+  async choose(id) {
+    const r = await this.sync('choose', { id });
+    if (G.surface) { Surface.setEra('presente'); Surface.showGhosts(null); }
+    return r;
+  },
+
+  // Interrogatório: o servidor diz a abertura; o jogador conversa livre e pode mostrar provas.
+  // Só a prova certa, no momento certo, arranca a confissão (decidido no servidor, não pela IA).
+  async talkTo(npc) {
+    const r = await this.sync('talk_open', { npc });
+    if (!r || !r.talk) { UI.toast(Cloud.on ? `${npc} não quer conversa agora.` : 'Conversas da história só funcionam com o servidor do jogo.', 'info'); return; }
+    const t = r.talk;
+    const ev = (r.evidence || []).map(e => `<button class="btn sm ev-btn ${e.ded ? 'ded' : ''}" type="button" data-ev="${escapeHtml(e.id)}">${e.ded ? '◆ ' : ''}${escapeHtml(e.title)}</button>`).join('');
+    UI.dialog({
+      kicker: t.kicker, title: npc, tone: 'story',
+      body: t.body.map(p => `<p class="lore">${escapeHtml(p)}</p>`).join('') +
+        (ev ? `<div class="ev-box"><small class="kicker">Mostrar prova</small><div class="ev-list">${ev}</div></div>` : '') + `
+        <div class="npc-chat">
+          <div class="npc-log"></div>
+          <form class="npc-form"><input class="npc-in" maxlength="200" autocomplete="off" placeholder="Pergunte algo a ${escapeHtml(npc.split(' ').slice(-2)[0])}…"><button class="btn" type="submit">Falar</button></form>
+        </div>`,
+      buttons: [{ label: 'Encerrar conversa', primary: true }],
+    });
+    this.bindChat(npc);
+    document.querySelectorAll('#dlg-body .ev-btn').forEach(b => b.addEventListener('click', async () => {
+      if (b.disabled) return;
+      b.disabled = true;
+      const rr = await this.sync('present', { npc, item: b.dataset.ev });
+      b.disabled = false;
+      const log = $('#dlg-body .npc-log');
+      if (rr && rr.talk && rr.talk.reply && log) {
+        const p1 = document.createElement('p');
+        p1.className = 'me';
+        p1.textContent = `Você mostra: ${b.textContent.replace(/^◆ /, '')}`;
+        const p2 = document.createElement('p');
+        p2.className = 'lore';
+        p2.textContent = rr.talk.reply;
+        log.append(p1, p2);
+        log.scrollTop = log.scrollHeight;
+      }
+    }));
+  },
+
+  async combine(a, b) {
+    const r = await this.sync('combine', { a, b });
+    if (r && r.combine && !r.combine.ok) UI.toast('Essas duas pistas juntas não levam a nada.', 'info');
+    if (r && r.combine && r.combine.ok) { UI.journalSel = this.items().findIndex(i => i.id === r.combine.id); UI.renderJournal(); }
+    return r;
+  },
+
+  // Conversa com um personagem da história: o servidor monta quem ele é e o que pode contar
+  bindChat(npc) {
+    const form = $('#dlg-body .npc-form'), input = $('#dlg-body .npc-in'), log = $('#dlg-body .npc-log');
+    if (!form) return;
+    const hist = [];
+    const add = (from, text) => {
+      const p = document.createElement('p');
+      p.className = from === 'player' ? 'me' : 'lore';
+      p.textContent = from === 'player' ? text : `“${text}”`;
+      log.appendChild(p);
+      log.scrollTop = log.scrollHeight;
+      return p;
+    };
+    form.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const text = input.value.trim();
+      if (!text || Mind.busy) return;
+      input.value = '';
+      add('player', text);
+      const w = add('npc', '…');
+      w.classList.add('muted');
+      const sh = G.S.ship;
+      const reply = await Mind.say(npc, hist, text, { player: { id: Cloud.id, key: Cloud.key }, region: Cloud.region(sh.x, sh.y), npc });
+      hist.push({ from: 'player', text });
+      const r = reply || 'Ela olha para o chão de sal e não responde.';
+      hist.push({ from: 'npc', text: r });
+      w.classList.remove('muted');
+      w.textContent = reply ? `“${r}”` : r;
+    });
+    setTimeout(() => input.focus(), 60);
+  },
+
+  // Alvo do objetivo no mapa do espaço (para a bússola do HUD)
+  hudTarget() {
+    const poi = this.poi;
+    if (!poi || !G.S || !G.world) return null;
+    const home = G.world.getSector(0, 0);
+    if (poi === 'colibri') {
+      const st = home.stations[0];
+      if (!st) return null;
+      const [x, y] = G.world.planetPos(st, G.S.time);
+      return { x, y, label: st.name };
+    }
+    const t = home.planets.find(p => p.story === 'tarsa');
+    if (!t) return null;
+    const [x, y] = G.world.planetPos(t, G.S.time);
+    return { x, y, label: poi === 'cratera' ? 'Tarsa · Cratera Calada' : 'Tarsa · base do elevador' };
+  },
+
+  // Diário: aba "Caso"
+  items() {
+    const st = this.st;
+    return st ? [...(st.deds || []).map(d => ({ ...d, ded: true })), ...(st.clues || [])] : [];
+  },
+
+  journalHtml(sel) {
+    const st = this.st;
+    if (!st) return { list: '', detail: `<p class="empty">${Cloud.on ? 'Carregando o caso…' : 'O caso só existe com o servidor do jogo (jogue pelo endereço publicado).'}</p>` };
+    const items = this.items();
+    const list = items.map((c, i) => `<li data-i="${i}" class="${i === sel ? 'on' : ''}" tabindex="0"><span class="swatch" style="--c:${c.ded ? '#b48cff' : '#e8b04a'}"></span><div><b>${c.ded ? '◆ ' : ''}${escapeHtml(c.title)}</b><small>${c.ded ? 'Dedução' : 'Pista'}</small></div></li>`).join('');
+    const c = items[sel];
+    const others = c ? items.filter(o => o.id !== c.id) : [];
+    const finals = { salineiros: 'Você devolveu a verdade aos salineiros.', dorn: 'Você vendeu a salina 7 à Casa Dorn.', igreja: 'A Igreja do Farol fechou a Fenda.' };
+    const detail = `
+      <small class="kicker" style="color:#e8b04a">A Cratera Calada${c && c.ded ? ' · dedução' : ''}</small>
+      <h3>${c ? escapeHtml(c.title) : 'O sumiço de Davi Brannam'}</h3>
+      <p class="d-text">${c ? escapeHtml(c.text) : 'Ilva Brannam, mestre de salina em Tarsa, pediu ajuda: o filho dela sumiu perto da Cratera Calada.'}</p>
+      ${c && others.length ? `<div class="combine"><small class="kicker">Combinar com outra pista</small>
+        <div class="combine-row"><select id="cmb-b">${others.map(o => `<option value="${escapeHtml(o.id)}">${o.ded ? '◆ ' : ''}${escapeHtml(o.title)}</option>`).join('')}</select>
+        <button class="btn sm primary" type="button" id="cmb-go" data-a="${escapeHtml(c.id)}">Combinar</button></div></div>` : ''}
+      <dl class="facts">
+        ${st.objective ? `<div><dt>Próximo passo</dt><dd>${escapeHtml(st.objective)}</dd></div>` : ''}
+        ${st.final ? `<div><dt>Desfecho</dt><dd>${finals[st.final]}</dd></div>` : ''}
+        <div><dt>Pistas</dt><dd>${(st.clues || []).length} · deduções ${(st.deds || []).length}</dd></div>
+        ${st.uses ? `<div><dt>Uso do Cristal</dt><dd>${st.uses}× (o cristal cobra de quem usa)</dd></div>` : ''}
+      </dl>`;
+    return { list, detail };
   },
 };
 
@@ -14204,6 +14617,7 @@ const Deck = {
   },
 
   talk(npc) {
+    if (npc.story) { Story.talkTo(npc.name); Sfx.click(); return; }
     const s = G.deck;
     const line = npc.lines[Math.floor(Math.random() * npc.lines.length)];
     this.rumors ||= UI.makeRumors(s.st);
@@ -15026,11 +15440,16 @@ const Deck = {
       { role: 'tripulante', wander: 'hangar', x: 2, y: -64, h: 0, lines: DECK_ATC_LINES, chatty: 0.5 },
       { role: 'tripulante', wander: 'ring2', x: 19, y: -8, h: FLOOR2_H, lines: DECK_CMD_LINES, chatty: 0.45 },
     ];
+    // História: o inspetor que arquivou o caso Brannam fica no balcão da Guilda da Estação Colibri
+    if (s.st.name === 'Estação Colibri') {
+      defs.push({ role: 'inspetor', titleRole: 'INSPETOR DA GUILDA', fixedName: 'Inspetor Hollis Varga', story: true, x: -58.6, y: -14.2, h: 0, a: -0.4,
+        lines: ['Regulamento é regulamento, piloto.', 'Tenho relatório para fechar.', 'Tarsa? Lugar de sal e de problema.'], chatty: 0.25 });
+    }
     defs.forEach((d, i) => {
       const [sc, dc, gc] = suits[i % suits.length];
       const f = this.makeFigure(sc, dc, gc);
       const n = {
-        ...d, name: names[i % names.length], g: f.g, legs: f.legs, arms: f.arms, a: d.a ?? rng.range(0, TAU),
+        ...d, name: d.fixedName || names[i % names.length], g: f.g, legs: f.legs, arms: f.arms, a: d.a ?? rng.range(0, TAU),
         tx: d.x, ty: d.y, wait: rng.range(0, 4), phase: rng.range(0, TAU), moving: false,
         say: null, sayCd: rng.range(2, 8),
       };
@@ -16330,6 +16749,8 @@ function startGame(save, isNew) {
   refreshObjective();
   UI.enterGame();
   Space3D.start();
+  Story.reset();
+  Story.sync(isNew ? 'new_game' : 'sync');
   if (isNew) {
     UI.dialog({
       kicker: 'Expedição Colibri',
@@ -17706,6 +18127,18 @@ const UI = {
         return;
       }
     }
+    const so = Story.hudTarget();
+    if (so) {
+      el.dataset.state = 'mission';
+      el.style.setProperty('--mc', '#e8b04a');
+      $('#obj-kicker').textContent = 'A Cratera Calada';
+      $('#obj-text').textContent = so.label;
+      const dx = so.x - sh.x, dy = so.y - sh.y;
+      const d = Math.hypot(dx, dy);
+      $('#obj-dist').textContent = d > SECTOR * 0.1 ? `${fmtNum(d / SECTOR, 1)} UA` : `${fmtInt(d * 10)} km`;
+      $('#obj-arrow').style.transform = `rotate(${Math.atan2(dy, dx)}rad)`;
+      return;
+    }
     if (!G.objective) {
       el.dataset.state = 'free';
       $('#obj-kicker').textContent = 'Missão cumprida';
@@ -18224,6 +18657,15 @@ const UI = {
       <div><b>${S.stats.mined}</b><span>asteroides minerados</span></div>
       <div><b>${S.stats.samples || 0}</b><span>amostras de solo</span></div>`;
 
+    if (f === 'caso') {
+      const n = Story.items().length;
+      if (this.journalSel === null || this.journalSel >= n) this.journalSel = n ? 0 : -1;
+      const h = Story.journalHtml(this.journalSel);
+      $('#j-list').innerHTML = h.list;
+      $('#j-detail').innerHTML = h.detail;
+      $('#cmb-go')?.addEventListener('click', e => Story.combine(e.currentTarget.dataset.a, $('#cmb-b').value));
+      return;
+    }
     if (f === 'missions') {
       const mList = S.missions || [];
       if (!mList.length) {
@@ -19106,6 +19548,7 @@ function frame(now) {
   Fade.flush(canvas, $('#overlay'));
   Audio2.update(dt);
   Remote.update(dt);
+  Story.tick(dt);
   UI.update(dt);
   if (G.modal === 'map') UI.drawMap();
 }

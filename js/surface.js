@@ -287,7 +287,7 @@ function terrainSpec(p) {
 // encostas, relevo fino por derivadas e água que reflete o céu. Tudo no pixel, sem custo de geometria.
 const GROUND_DETAIL_GLSL = GLSL_NOISE + `
 uniform vec3 uSky; uniform vec3 uRock; uniform vec3 uDeep; uniform float uWater;
-uniform vec3 uTintA; uniform vec3 uTintB; uniform vec3 uCity; uniform float uDune; uniform float uDuneK;
+uniform vec3 uTintA; uniform vec3 uTintB; uniform vec3 uCity; uniform float uDune; uniform float uDuneK; uniform vec3 uCrater;
 varying float vWet; varying vec3 vUpV; varying float vHgt;
 float gN(vec2 p) { return vnoise(vec3(mod(p, 256.0), 0.5)); }
 float gWet = 0.0;
@@ -336,6 +336,20 @@ void groundDetail(inout vec3 n, inout vec3 alb) {
       alb = mix(alb, urb, cityK);
     }
   }
+  // Cratera Calada: fundo de crosta de sal rachada, paredes escurecidas, borda clara
+  float cFloor = 0.0;
+  if (uCrater.z > 0.0) {
+    float ct = length(vFlat - uCrater.xy) / uCrater.z;
+    if (ct < 1.5) {
+      cFloor = 1.0 - smoothstep(0.45, 0.68, ct);
+      float wall = smoothstep(0.45, 0.68, ct) * (1.0 - smoothstep(0.92, 1.12, ct));
+      float cell = abs(gN(vFlat / 14.0) - gN(vFlat / 14.0 + 31.0));
+      float crack = 1.0 - smoothstep(0.02, 0.06 + px * 0.004, cell);
+      vec3 salt = vec3(0.4, 0.38, 0.35) * (0.9 + v * 0.6);
+      alb = mix(alb, mix(salt, salt * 0.35, crack * 0.8), cFloor * dry);
+      alb = mix(alb, alb * vec3(0.5, 0.4, 0.38), wall * 0.75);
+    }
+  }
   float up = dot(n, normalize(vUpV));
   float rockK = smoothstep(0.88, 0.7, up) * (1.0 - gWet);
   // penhasco: camadas de sedimento pela altura, onduladas, com frestas escuras
@@ -355,7 +369,7 @@ void groundDetail(inout vec3 n, inout vec3 alb) {
     float ph = vFlat.x * 0.075 + vFlat.y * 0.025 + gN(vFlat * 0.0023) * 9.5;
     float sn = sin(ph);
     float fd = 1.0 - smoothstep(0.05, 0.18, px / 80.0);
-    hb += (1.0 - sqrt(sn * sn + 0.05)) * 7.5 * fd * uDune * uDuneK * dry;
+    hb += (1.0 - sqrt(sn * sn + 0.05)) * 7.5 * fd * uDune * uDuneK * dry * (1.0 - cFloor);
   }
   // grão fino (só no ladrilho de perto): pedrisco e ondulações de 8 m a 0,6 m, somem antes de serrilhar
   if (uDuneK < 0.5) {
@@ -530,6 +544,17 @@ const Surface = {
     Globe.build(this.scene, s.p, s.d, arr);
     Flight.arrive(s, arr);
     this.elevNT = arr.nT ? arr.nT.clone().normalize() : null;
+    // Tarsa: a Cratera Calada fica 38 km a leste da base do elevador (direção fixa no planeta)
+    Globe.feature = null;
+    this.fenda = null;
+    this.craterH = -200;
+    if (s.p.story === 'tarsa' && this.elevNT) {
+      const n = this.elevNT, ref = Math.abs(n.y) > 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 1, 0);
+      const e = new T.Vector3().crossVectors(ref, n).normalize(), th = 38000 / PR;
+      Globe.feature = { n: n.clone().multiplyScalar(Math.cos(th)).addScaledVector(e, Math.sin(th)).normalize(), r: 1600 };
+      this.fenda = this.buildFenda();
+      this.scene.add(this.fenda);
+    }
     this.atBase = false;
     this.tether = null;
     this.cityNight = null;
@@ -601,6 +626,12 @@ const Surface = {
       };
     }
     this.placeContent(s);
+    if (Globe.feature) {
+      const [cx, cy] = Globe.proj(Globe.feature.n);
+      this.craterH = this.spec.height(cx, cy);
+      this.ensureGroundU().uCrater.value.set(cx, cy, Globe.feature.r);
+    }
+    if (this.atBase && s.p.story === 'tarsa') Story.once('arrive_base', { planet: 'tarsa' });
     this.job = null;
     this.hs = null;
     this.gcx = this.gcy = 1e9;
@@ -799,6 +830,7 @@ const Surface = {
       uWater: { value: liq && liq.kind === 'water' ? 1 : 0.15 },
       uTintA: { value: new T.Vector3(...TA) }, uTintB: { value: lin(TB) },
       uCity: { value: new T.Vector3(0, 0, 0) },
+      uCrater: { value: new T.Vector3(0, 0, 0) },
       uDune: { value: k === 'desertico' ? 1 : 0 },
     });
   },
@@ -877,7 +909,7 @@ const Surface = {
           .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n  groundDetail(normal, diffuseColor.rgb);')
           .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n  totalEmissiveRadiance += waterSky(normal);');
       };
-      mat.customProgramCacheKey = () => 'ring12';
+      mat.customProgramCacheKey = () => 'ring14';
       const mesh = new T.Mesh(g, mat);
       mesh.frustumCulled = false;
       mesh.visible = false;
@@ -1050,6 +1082,11 @@ const Surface = {
   baseDialog() {
     const s = G.surface, p = s.p;
     const buttons = [{ label: 'Subir pelo elevador', primary: true, action: () => this.boardElevator() }];
+    // Tarsa: Ilva espera na laje e a Casa Dorn tem salão na base
+    if (p.story === 'tarsa') {
+      buttons.push({ label: 'Falar com Ilva Brannam', action: () => setTimeout(() => Story.talkTo('Ilva Brannam'), 60) });
+      buttons.push({ label: 'Salão da Casa Dorn', action: () => setTimeout(() => Story.talkTo('Casimir Dorn'), 60) });
+    }
     if (p.civ >= 3 && this.cat) buttons.push({ label: 'Lançar pela catapulta', action: () => this.startCatapult() });
     buttons.push({ label: 'Decolar com a nave', action: () => this.board() });
     buttons.push({ label: 'Ficar em solo' });
@@ -1263,6 +1300,10 @@ const Surface = {
     Flight.active = false;
     Flight.releaseMouse();
     if (Globe.group) Globe.dispose();
+    Globe.feature = null;
+    Sfx.setSilence(0);
+    if (this.era === 'passado') this.setEra('presente');
+    this.ghosts = null;
     Flora.dispose();
     if (this.scene) this.dispose();
     this.job = null;
@@ -1424,6 +1465,92 @@ const Surface = {
       this.liqMat.uniforms.uDepthC.value.set(cx, cy);
     }
     this.scatter(cx, cy);
+  },
+
+  // Figuras do eco (fantasmas azulados) ou da outra época (pessoas de verdade) em volta da Fenda
+  showGhosts(kind) {
+    const T = THREE;
+    if (this.ghosts) { this.fenda?.remove(this.ghosts); this.ghosts = null; }
+    if (!kind || !this.fenda) return;
+    const g = new T.Group();
+    const echo = kind === 'eco';
+    const mat = c => echo
+      ? new T.MeshBasicMaterial({ color: c, transparent: true, opacity: 0.45, blending: T.AdditiveBlending, depthWrite: false })
+      : new T.MeshStandardMaterial({ color: c, roughness: 0.8 });
+    const person = (x, z, c, h = 1.8, ry = 0) => {
+      const p = new T.Group();
+      const body = new T.Mesh(new T.CylinderGeometry(0.24 * h / 1.8, 0.3 * h / 1.8, h * 0.62, 10), mat(c));
+      body.position.y = h * 0.55;
+      const head = new T.Mesh(new T.SphereGeometry(0.13 * h, 12, 8), mat(c));
+      head.position.y = h * 0.95;
+      const coat = new T.Mesh(new T.CylinderGeometry(0.3 * h / 1.8, 0.42 * h / 1.8, h * 0.5, 10, 1, true), mat(c));
+      coat.position.y = h * 0.38;
+      p.add(body, head, coat);
+      p.position.set(x, 0, z);
+      p.rotation.y = ry;
+      p.scale.setScalar(3.2); // visível de longe: a Cratera é enorme
+      g.add(p);
+      return p;
+    };
+    if (echo) {
+      person(-6, 26, 0x8fd8ff);                 // Davi correndo para a Fenda
+      person(-14, 70, 0x6f86a8); person(4, 74, 0x6f86a8); // homens de casaco cinza
+      person(10, -22, 0xd8b0ff, 1.9, Math.PI);  // a figura com o casaco da Andorinha, do outro lado
+    } else {
+      person(-14, 18, 0x6e5a44);                // Davi, agora Tomas
+      person(12, 14, 0x2c3a5c, 1.85);           // Iara Senn, casaco da Andorinha
+      const fire = R3.sprite(0xff9a3c, 9, 0.9);
+      fire.position.set(-2, 2, 22);
+      g.add(fire);
+    }
+    g.userData.t0 = performance.now();
+    g.userData.echo = echo;
+    Post.linearize(g);
+    this.ghosts = g;
+    this.fenda.add(g);
+  },
+
+  // A outra época: Tarsa 40 anos antes, sem elevador nem cidade, luz mais velha
+  setEra(era) {
+    this.era = era;
+    const past = era === 'passado';
+    const c = R3.renderer && R3.renderer.domElement;
+    if (c) c.style.filter = past ? 'sepia(0.38) saturate(0.78) contrast(1.06) brightness(0.96)' : '';
+    for (const o of [this.tether, this.rideClimber, this.contentG]) if (o) o.visible = !past;
+    UI.toast(past ? 'Tarsa · 40 anos antes' : 'De volta ao presente', 'info');
+  },
+
+  // A Fenda no fundo da Cratera Calada: um rasgo vertical escuro com borda violeta que tremula
+  buildFenda() {
+    const T = THREE, g = new T.Group();
+    const m = new T.ShaderMaterial({
+      uniforms: { time: { value: 0 } },
+      vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: `uniform float time; varying vec2 vUv;
+        void main() {
+          float x = abs(vUv.x - 0.5) * 2.0, y = vUv.y;
+          float wob = sin(y * 23.0 + time * 1.3) * 0.02 + sin(y * 7.0 - time * 0.7) * 0.03;
+          float w = 0.34 * (1.0 - pow(abs(y * 2.0 - 1.0), 2.5)) + wob;
+          if (w <= 0.0) discard;
+          float core = 1.0 - smoothstep(w * 0.5, w, x);
+          float edge = (1.0 - smoothstep(w, w * 2.4, x)) - core;
+          float a = clamp(core * 0.95 + edge * 0.7, 0.0, 1.0);
+          if (a < 0.01) discard;
+          vec3 col = mix(vec3(0.5, 0.32, 1.0) * (2.2 + sin(time * 3.0 + y * 9.0) * 0.6) * edge, vec3(0.004, 0.0, 0.01), core);
+          gl_FragColor = vec4(col, a);
+        }`,
+      transparent: true, depthWrite: false, side: T.DoubleSide,
+    });
+    m.userData.lin = true;
+    for (const r of [0, Math.PI / 2]) {
+      const p = new T.Mesh(new T.PlaneGeometry(80, 320), m);
+      p.position.y = 150;
+      p.rotation.y = r;
+      p.frustumCulled = false;
+      g.add(p);
+    }
+    g.userData.mat = m;
+    return g;
   },
 
   // Profundidade da água sobre o terreno de perto (0..8 m em 0..255), para a espuma e o raso
@@ -1790,7 +1917,7 @@ const Surface = {
   }`)
           .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n  groundDetail(normal, diffuseColor.rgb);');
       };
-      tm.customProgramCacheKey = () => 'tileG8';
+      tm.customProgramCacheKey = () => 'tileG10';
     }
     scene.add(this.terrain);
 
@@ -3177,6 +3304,25 @@ const Surface = {
     const camPF = Globe.fromDisplay(cam.position, this.tmpP);
     const Tr = Globe.sunTransmit(camPF, this.tmpT);
     const camAlt = camPF.length() - PR;
+    if (Globe.feature && this.fenda) {
+      const fn = Globe.feature.n;
+      Globe.toDisplay(this.v.copy(fn).multiplyScalar(PR + this.craterH - 4), this.fenda.position);
+      this.fenda.quaternion.setFromUnitVectors(this.v2.set(0, 1, 0), Globe.dirToDisplay(fn, this.v));
+      this.fenda.userData.mat.uniforms.time.value = realTime;
+      const dC = Math.acos(clamp(this.v.copy(camPF).normalize().dot(fn), -1, 1)) * PR;
+      Sfx.setSilence((1 - smooth(clamp((dC - 1300) / 1300, 0, 1))) * (1 - smooth(clamp((camAlt - this.craterH - 1500) / 2000, 0, 1))));
+      const low = s.phase === 'walk' || (s.agl ?? 999) < 250;
+      if (dC < 1500 && low) Story.once('crater', { planet: 'tarsa' });
+      if (Story.step === 'eco' && dC < 350 && (s.phase === 'walk' || (s.agl ?? 999) < 150)) Story.once('echo');
+      if (Story.step === 'fenda' && dC < 170 && (s.phase === 'walk' || (s.agl ?? 999) < 90)) Story.once('enter_fenda');
+      // o eco some aos poucos e tremula; as pessoas da outra época ficam
+      if (this.ghosts && this.ghosts.userData.echo) {
+        const age = (performance.now() - this.ghosts.userData.t0) / 1000;
+        const k = Math.max(0, 1 - age / 40) * (0.75 + 0.25 * Math.sin(realTime * 9));
+        this.ghosts.traverse(o => { if (o.material) o.material.opacity = 0.45 * k; });
+        if (age > 40) this.showGhosts(null);
+      }
+    }
     const day = clamp((Tr.x + Tr.y + Tr.z) / 3, 0, 1);
     this.dayK = day;
     const SL = Globe.sunLin;
@@ -3308,6 +3454,11 @@ const Surface = {
         x.restore();
         return null;
       };
+      if (Globe.feature && s.p.story === 'tarsa') {
+        const [cx, cy] = Globe.proj(Globe.feature.n), d = dist(fx, fy, cx, cy);
+        const want = Story.poi === 'cratera';
+        if (want || d < 8000) marker(cx, this.groundAt(cx, cy) + 90, cy, `CRATERA CALADA · ${d > 1000 ? `${fmtNum(d / 1000, 1)} KM` : `${fmtInt(d)} M`}`, 'rgba(232,176,74,0.95)', want);
+      }
       const tags = { geo: 'AMOSTRA', bio: 'AMOSTRA BIO', relic: 'RELÍQUIA' };
       const cols = { geo: 'rgba(111,227,255,0.95)', bio: 'rgba(123,227,160,0.95)', relic: 'rgba(180,140,255,0.95)' };
       s.samples.forEach((m, i) => {

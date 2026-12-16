@@ -1,6 +1,7 @@
 // Mente dos personagens: o jogo manda quem fala (persona), o histórico curto e a fala do jogador;
 // o Worker monta o contexto e pede a resposta ao Workers AI. Tudo enxuto para caber na cota grátis.
 import { json, playerStub, universeStub } from './index.js';
+import { NPCS, npcContext } from './story.js';
 
 const DEFAULT_MODEL = '@cf/meta/llama-3.1-8b-instruct';
 const SYSTEM = `Você é um personagem do jogo Deriva Estelar, uma ficção científica sombria sobre uma frota à deriva há trezentos anos.
@@ -28,6 +29,8 @@ export async function talk(req, env, ctx) {
   // memória do jogador com este personagem e o estado dele no universo
   const player = body.player ? await playerStub(env, body.player.id, body.player.key) : null;
   if (player && !(await player.allowTalk())) return json({ text: null, error: 'muitas conversas nesta hora' }, 429);
+  // personagem da história: a ficha do servidor manda (o que sabe e o que esconde), não o texto do jogo
+  if (player && NPCS[who]) persona = npcContext(who, await player.storyState()) || persona;
   if (player && who) {
     const mem = await player.memories(who, 6);
     if (mem.length) persona += `\nO que você lembra do piloto de conversas anteriores: ${mem.join(' ')}`;

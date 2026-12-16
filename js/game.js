@@ -127,6 +127,8 @@ function startGame(save, isNew) {
   refreshObjective();
   UI.enterGame();
   Space3D.start();
+  Story.reset();
+  Story.sync(isNew ? 'new_game' : 'sync');
   if (isNew) {
     UI.dialog({
       kicker: 'Expedição Colibri',

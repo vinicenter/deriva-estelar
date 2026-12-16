@@ -219,6 +219,7 @@ const Deck = {
   },
 
   talk(npc) {
+    if (npc.story) { Story.talkTo(npc.name); Sfx.click(); return; }
     const s = G.deck;
     const line = npc.lines[Math.floor(Math.random() * npc.lines.length)];
     this.rumors ||= UI.makeRumors(s.st);
@@ -1041,11 +1042,16 @@ const Deck = {
       { role: 'tripulante', wander: 'hangar', x: 2, y: -64, h: 0, lines: DECK_ATC_LINES, chatty: 0.5 },
       { role: 'tripulante', wander: 'ring2', x: 19, y: -8, h: FLOOR2_H, lines: DECK_CMD_LINES, chatty: 0.45 },
     ];
+    // História: o inspetor que arquivou o caso Brannam fica no balcão da Guilda da Estação Colibri
+    if (s.st.name === 'Estação Colibri') {
+      defs.push({ role: 'inspetor', titleRole: 'INSPETOR DA GUILDA', fixedName: 'Inspetor Hollis Varga', story: true, x: -58.6, y: -14.2, h: 0, a: -0.4,
+        lines: ['Regulamento é regulamento, piloto.', 'Tenho relatório para fechar.', 'Tarsa? Lugar de sal e de problema.'], chatty: 0.25 });
+    }
     defs.forEach((d, i) => {
       const [sc, dc, gc] = suits[i % suits.length];
       const f = this.makeFigure(sc, dc, gc);
       const n = {
-        ...d, name: names[i % names.length], g: f.g, legs: f.legs, arms: f.arms, a: d.a ?? rng.range(0, TAU),
+        ...d, name: d.fixedName || names[i % names.length], g: f.g, legs: f.legs, arms: f.arms, a: d.a ?? rng.range(0, TAU),
         tx: d.x, ty: d.y, wait: rng.range(0, 4), phase: rng.range(0, TAU), moving: false,
         say: null, sayCd: rng.range(2, 8),
       };

@@ -527,15 +527,17 @@ const Globe = {
   makeMacro(base, liquid) {
     const smp = this.makeSampler();
     this.sampler = smp;
-    if (!smp) return base;
     const mtn = this.makeMountains(liquid);
+    // mapa ainda carregando: sem continentes, mas a cratera da história existe do mesmo jeito
+    if (!smp) return this.feature ? (x, y) => { const cr = mtn.crater(x, y); return base(x, y) * (1 - 0.85 * mtn.floor) + cr; } : base;
     return (x, y) => {
       // o mapa tem ~1,5 km por pixel: sem ruído, a costa vira escada de pixels
       const a = smp(x, y, 3) / 255 + mtn.coast(x, y);
       let m;
       if (liquid) m = a < 0.18 ? (a / 0.18 - 1) * 150 - 8 : ((a - 0.18) / 0.82) * 230 + 4;
       else m = (a - 0.5) * 240;
-      return m + mtn(x, y, a) + base(x, y) * 0.55;
+      const cr = mtn.crater(x, y);
+      return m + mtn(x, y, a) + cr + base(x, y) * 0.55 * (1 - 0.85 * mtn.floor);
     };
   },
 
@@ -570,6 +572,21 @@ const Globe = {
       const w = (N.noise3(v.x * kWarp, v.y * kWarp, v.z * kWarp) - 0.5) * 1.6;
       const rr = N.ridged(v.x * kRid + w, v.y * kRid - w, v.z * kRid + w * 0.5, 5);
       return Math.pow(rr, 2.4) * amp * 1.5 * mask;
+    };
+    // Cratera de história (Globe.feature, direção no referencial do planeta): bacia com borda alta
+    const feat = this.feature;
+    const cm = feat ? feat.n.clone().applyQuaternion(qi) : null;
+    f.floor = 0; // 1 no fundo plano da cratera (sem dunas), 0 fora
+    f.crater = (x, y) => {
+      f.floor = 0;
+      if (!cm) return 0;
+      at(x, y);
+      const d = Math.acos(clamp(v.x * cm.x + v.y * cm.y + v.z * cm.z, -1, 1)) * PR;
+      const t = d / feat.r;
+      if (t > 1.8) return 0;
+      f.floor = 1 - smooth(clamp((t - 0.5) / 0.45, 0, 1));
+      const bowl = t < 1 ? -240 * Math.pow(1 - t * t, 1.2) : 0;
+      return bowl + 90 * Math.exp(-(((t - 1) / 0.2) ** 2));
     };
     f.coast = (x, y) => {
       at(x, y);

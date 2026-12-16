@@ -21,6 +21,7 @@ const Cloud = {
     if (!this.on) return;
     this.identity();
     window.addEventListener('pagehide', () => this.flush(true));
+    if (G.mode === 'play') Story.sync();
     // Navegador sem save (TV reinstalada, outro aparelho com o mesmo jogador): traz o do servidor
     if (!readSave()) {
       const r = await this.req('GET', '/api/player/save');
