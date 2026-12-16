@@ -125,7 +125,9 @@ class World {
     let reach = 0; // raio ocupado pelo sistema
 
     if (hasSystem) {
-      const st = isHome ? STAR_TYPES[2] : rng.weighted(STAR_TYPES.map(t => [t, dHome < 2 && (t.blackhole || t.pulsar) ? 0 : t.w]));
+      const st = isHome
+        ? rng.weighted(STAR_TYPES.slice(0, 5).map(t => [t, t.w]))
+        : rng.weighted(STAR_TYPES.map(t => [t, dHome < 2 && (t.blackhole || t.pulsar) ? 0 : t.w]));
       const star = {
         id: id('s'), kind: 'star', type: st,
         x: cx + (isHome ? 0 : rng.range(-450, 450)), y: cy + (isHome ? 0 : rng.range(-450, 450)),
@@ -138,12 +140,14 @@ class World {
       sec.name = star.name;
 
       let orbit = star.r * (st.blackhole ? 3.2 : 2) + 360 + rng.range(0, 140);
-      const nPlanets = isHome ? 4 : st.blackhole ? rng.int(0, 2) : rng.int(1, 6);
+      const nPlanets = isHome ? rng.int(3, 6) : st.blackhole ? rng.int(0, 2) : rng.int(1, 6);
       const dir = rng.chance(0.5) ? 1 : -1;
-      const homeTypes = ['vulcanico', 'oceanico', 'desertico', 'gasoso'];
       for (let i = 0; i < nPlanets && orbit < 2700; i++) {
         const zone = orbit < 1000 ? 0 : orbit < 1900 ? 1 : 2;
-        const typeKey = isHome ? homeTypes[i] : rng.weighted(ZONE_TYPES[zone]);
+        let typeKey = rng.weighted(ZONE_TYPES[zone]);
+        if (isHome && i === 0 && typeKey === 'gasoso') {
+          typeKey = rng.pick(['oceanico', 'exuberante', 'desertico', 'rochoso', 'vulcanico', 'cristalino']);
+        }
         const pt = PLANET_TYPES[typeKey];
         const r = rng.range(pt.r[0], pt.r[1]);
         if (typeKey === 'gasoso') orbit += 90;
@@ -172,11 +176,11 @@ class World {
           x: 0, y: 0,
         };
         sec.planets.push(p);
-        orbit += isHome ? 400 : (typeKey === 'gasoso' ? 560 : 420) + rng.range(0, 200);
+        orbit += (typeKey === 'gasoso' ? 520 : 380) + rng.range(0, 180);
       }
 
       // Posto avançado / Megaestação orbital (órbita própria, depois dos planetas)
-      if ((isHome || (!st.blackhole && rng.chance(0.35))) && orbit < 3180) {
+      if (isHome || (!st.blackhole && rng.chance(0.35) && orbit < 3180)) {
         const names = STATION_NAMES;
         const s = {
           id: id('st'), kind: 'station', star, orbitR: orbit, angle0: rng.range(0, TAU), angVel: dir * 10 / orbit,
